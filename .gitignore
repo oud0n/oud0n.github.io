@@ -1,2 +1,9 @@
 .claude/
 .DS_Store
+_worker/node_modules/
+_worker/.wrangler/
+_worker/.staging-assets/
+_worker/test-results/
+_worker/playwright-report/
+.dev.vars*
+.env*

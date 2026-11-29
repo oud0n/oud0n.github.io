@@ -6,6 +6,7 @@
 - `assets/site.css`：全ページ共通の見た目
 - `<アプリ>/index.html`：サポート（App Store Connect の「サポート URL」）
 - `<アプリ>/privacy.html`：プライバシーポリシー（「プライバシーポリシー URL」）
+- `_worker/`・`_docs/`：不具合報告の受付窓口（試作）の Workers と仕様。`_` で始まるフォルダはサイトとして配信されない。一覧は `_docs/COMPONENTS.md`
 
 ## 製品案内
 
