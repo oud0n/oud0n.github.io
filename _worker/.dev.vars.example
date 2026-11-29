@@ -1,0 +1,6 @@
+# Local mock services only. Generate an ephemeral PKCS#8 test key; never use a real key here.
+TURNSTILE_SECRET=1x0000000000000000000000000000000AA
+GITHUB_APP_CLIENT_ID=local-test-client
+GITHUB_APP_INSTALLATION_ID=1
+GITHUB_APP_PRIVATE_KEY=TODO_GENERATE_TEST_RSA_KEY
+IP_HASH_SECRET=local-test-only-ip-hash

@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+.staging-assets/
+# Existing approved specifications have not been reformatted.
+SPEC.md
+VERIFY.md
+.dev.vars*

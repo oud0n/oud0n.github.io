@@ -1,0 +1,2 @@
+# Keep the template only; real local values remain ignored by the parent rules.
+!.dev.vars.example
