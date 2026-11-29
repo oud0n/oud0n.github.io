@@ -1,0 +1,899 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  test,
+  chromium,
+  expect,
+  type Page,
+  type Route,
+  type BrowserContext,
+  type APIRequestContext,
+} from "@playwright/test";
+import { apps } from "../src/apps";
+
+const api = "http://127.0.0.1:8787";
+const storage = "oudon-report-draft";
+const config = {
+  apps: apps.map((a) => ({
+    id: a.id,
+    name: a.name,
+    questions: a.questions,
+    issuesUrl: "https://github.com/oud0n/report-intake-test/issues",
+  })),
+  turnstileSitekey: "mock-sitekey",
+};
+const formatted = {
+  title: "[不具合 / Bug] Example",
+  body: "Report example\n\nReference",
+  hash: "a".repeat(64),
+};
+const success = {
+  outcome: "created",
+  receiptNumber: 1,
+  issueUrl: "https://github.com/oud0n/report-intake-test/issues/1",
+};
+const script = `window.verification = { resets: 0, options: null }; window.turnstile = {
+  render(node, options) { verification.options = options; const button = document.createElement("button"); button.textContent = "Mock verification"; button.type = "button"; button.addEventListener("click", () => options.callback("mock-token")); node.append(button); return "mock"; },
+  reset() { verification.resets++; },
+  remove() {}
+};`;
+type Draft = {
+  submissionId: string;
+  state: string;
+  sending: boolean;
+  idAt: number;
+  startedAt: number;
+  answers: Record<string, string>;
+};
+const draft = (page: Page) =>
+  page.evaluate<Draft>(`JSON.parse(localStorage.getItem("${storage}"))`);
+const pick = (page: Page, id: string) => page.locator("#" + id);
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "http://127.0.0.1:8765",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+};
+async function routeApi(
+  page: Page,
+  path: string,
+  handler: (route: Route) => void | Promise<void>,
+) {
+  await page.route(api + path, async (route) => {
+    if (route.request().method() === "OPTIONS") {
+      await route.fulfill({ status: 204, headers: corsHeaders });
+      return;
+    }
+    await handler(route);
+  });
+}
+
+async function setup(context: BrowserContext, real = false, moreApps = false) {
+  // Browser requests never use the real external services, including from the mock widget.
+  await context.route("**/*", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.hostname === "challenges.cloudflare.com") {
+      await route.fulfill({
+        contentType: "application/javascript",
+        body: script,
+      });
+      return;
+    }
+    if (url.hostname !== "127.0.0.1") {
+      await route.abort();
+      return;
+    }
+    if (url.port !== "8787" || real) {
+      await route.continue();
+      return;
+    }
+    if (route.request().method() === "OPTIONS") {
+      await route.fulfill({ status: 204, headers: corsHeaders });
+      return;
+    }
+    const data =
+      url.pathname === "/apps"
+        ? {
+            ...config,
+            apps: moreApps
+              ? [
+                  ...config.apps,
+                  { ...config.apps[0], id: "second", name: "Second app" },
+                ]
+              : config.apps,
+          }
+        : url.pathname === "/preview"
+          ? formatted
+          : success;
+    await route.fulfill({
+      json: url.pathname === "/apps" ? { ...config, ...data } : data,
+      status: url.pathname === "/reports" ? 201 : 200,
+      headers: corsHeaders,
+    });
+  });
+}
+async function open(page: Page) {
+  await page.goto("/report/");
+  await expect(pick(page, "clear")).toBeVisible();
+}
+async function fill(page: Page, summary = "Example", platformSelected = false) {
+  if (!platformSelected) await pick(page, "choice-mac").click();
+  for (const value of [summary, "Observed", "Steps"]) {
+    await pick(page, "answer").fill(value);
+    await pick(page, "next").click();
+  }
+  await pick(page, "skip").click();
+  await pick(page, "skip").click();
+  await pick(page, "answer").fill("macOS");
+  await pick(page, "next").click();
+  await pick(page, "skip").click();
+  await pick(page, "skip").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+}
+async function verify(page: Page) {
+  await pick(page, "consent").check();
+  await page.getByRole("button", { name: "Mock verification" }).click();
+  await expect(pick(page, "submit")).toBeEnabled();
+}
+async function send(page: Page) {
+  await verify(page);
+  await pick(page, "submit").click();
+}
+async function mockReport(page: Page, status: number, result: object) {
+  await routeApi(page, "/reports", (route) =>
+    route.fulfill({
+      status,
+      json: result,
+      headers: corsHeaders,
+    }),
+  );
+}
+async function control(
+  request: APIRequestContext,
+  name: string,
+  data?: object,
+) {
+  const response = await request.post(api + "/__e2e/" + name, { data });
+  expect(response.ok()).toBeTruthy();
+}
+async function expectLocked(page: Page) {
+  await expect(pick(page, "new-report")).toBeVisible();
+  await expect(pick(page, "back")).toHaveCount(0);
+  expect((await draft(page)).state).not.toBe("unsent");
+}
+async function expectReceipt(page: Page) {
+  await expect(page.getByRole("heading", { name: /#1/ })).toBeVisible();
+}
+
+test("T8 全質問に答え任意を飛ばす", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await fill(page);
+  expect((await draft(page)).answers).toEqual({
+    platform: "mac",
+    summary: "Example",
+    what: "Observed",
+    steps: "Steps",
+    expected: "",
+    appVersion: "",
+    os: "macOS",
+    device: "",
+    logger: "",
+  });
+});
+test("T8 直して続ける・後ろの答えを保持", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await fill(page);
+  await pick(page, "back").click();
+  await pick(page, "edit-summary").click();
+  await pick(page, "answer").fill("Changed");
+  await pick(page, "next").click();
+  await expect(pick(page, "answer")).toHaveValue("Observed");
+  expect((await draft(page)).answers.os).toBe("macOS");
+});
+test("T8 直して確認へ戻る", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await fill(page);
+  await pick(page, "back").click();
+  await pick(page, "edit-summary").click();
+  await pick(page, "answer").fill("Changed");
+  await pick(page, "return-preview").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  expect((await draft(page)).answers.summary).toBe("Changed");
+});
+test("T8 言語切替と英語で最後まで", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await pick(page, "choice-browser").click();
+  await pick(page, "en").click();
+  await expect(page.getByText("Browser", { exact: true })).toBeVisible();
+  await fill(page, "Example", true);
+  expect((await draft(page)).answers.platform).toBe("browser");
+  await expect(
+    page.getByRole("heading", { name: "Review your report" }),
+  ).toBeVisible();
+});
+test("T8 再読み込みで下書きと送信IDを保持", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await pick(page, "choice-mac").click();
+  const before = await draft(page);
+  await page.reload();
+  await expect(pick(page, "answer")).toBeVisible();
+  expect(await draft(page)).toEqual(before);
+});
+test("T8 下書き消去で送信ID変更", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  const before = await draft(page);
+  await pick(page, "clear").click();
+  const after = await draft(page);
+  expect(after.submissionId).toMatch(/^[A-Za-z0-9_-]{22}$/);
+  expect(after.submissionId).not.toBe(before.submissionId);
+});
+test("T8 保存不可でも入力可能", async ({ page, context }) => {
+  await context.addInitScript(
+    "Storage.prototype.setItem = () => { throw new Error('disabled'); };",
+  );
+  await setup(context);
+  await open(page);
+  await expect(
+    page.getByText("この環境では下書きを保存できません。"),
+  ).toHaveCount(1);
+  await fill(page);
+});
+test("T8 壊れた下書きを破棄", async ({ page, context }) => {
+  await context.addInitScript(`localStorage.setItem("${storage}", "{broken")`);
+  await setup(context);
+  await open(page);
+  expect((await draft(page)).answers).toEqual({});
+});
+test("T8 キーボードだけで確認と送信", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await expect(pick(page, "choice-mac")).toBeFocused();
+  await page.keyboard.press("Enter");
+  for (const value of ["Example", "Observed", "Steps"]) {
+    await page.keyboard.insertText(value);
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Enter");
+  }
+  for (let i = 0; i < 2; i++) {
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Enter");
+  }
+  await page.keyboard.insertText("macOS");
+  await page.keyboard.press("Enter");
+  for (let i = 0; i < 2; i++) {
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Enter");
+  }
+  await expect(pick(page, "preview-title")).toBeVisible();
+  // Advance through the preview controls in document order.
+  for (let i = 0; i < 40; i++) {
+    if (
+      await pick(page, "consent").evaluate(
+        (n) => n === n.ownerDocument.activeElement,
+      )
+    )
+      break;
+    await page.keyboard.press("Tab");
+  }
+  await expect(pick(page, "consent")).toBeFocused();
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter");
+  await expectReceipt(page);
+});
+test("T8 2つ目のアプリを選べる", async ({ page, context }) => {
+  await setup(context, false, true);
+  await open(page);
+  await page.getByRole("button", { name: "Second app" }).click();
+  await expect(page.getByRole("heading", { name: "Second app" })).toBeVisible();
+  expect((await draft(page)).answers).toEqual({});
+  await expect(pick(page, "choice-mac")).toBeVisible();
+});
+test("T9 入力前と確認時の注意帯", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  const checkNotice = async () => {
+    await expect(page.locator(".report-notice")).toHaveCount(1);
+    for (const content of [
+      "誰でも読める",
+      "下書き",
+      "IP アドレス",
+      "Cloudflare Workers",
+      "氏名",
+      "report-intake-test",
+    ])
+      await expect(page.locator(".report-notice")).toContainText(content);
+  };
+  await checkNotice();
+  await fill(page);
+  await expect(page.locator("#preview-title")).toBeVisible();
+  await checkNotice();
+});
+test("T9 実Worker 確認画面と模擬GitHubの件名本文が完全一致", async ({
+  page,
+  context,
+  request,
+}) => {
+  await control(request, "reset");
+  await setup(context, true);
+  await open(page);
+  await fill(page);
+  const title = await pick(page, "preview-title").textContent();
+  const body = await pick(page, "preview-body").textContent();
+  expect(body).toContain((await draft(page)).submissionId);
+  await send(page);
+  await expectReceipt(page);
+  const issues = await (await request.get(api + "/__e2e/issues")).json();
+  expect(issues).toHaveLength(1);
+  expect(issues[0].title).toBe(title);
+  expect(issues[0].body).toBe(body);
+});
+test("T9 同意とTurnstile両方が必要", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await fill(page);
+  await expect(pick(page, "submit")).toBeDisabled();
+  await pick(page, "consent").check();
+  await expect(pick(page, "submit")).toBeDisabled();
+  await pick(page, "consent").uncheck();
+  await page.getByRole("button", { name: "Mock verification" }).click();
+  await expect(pick(page, "submit")).toBeDisabled();
+  await pick(page, "consent").check();
+  await expect(pick(page, "submit")).toBeEnabled();
+  expect(await page.evaluate("verification.options.action")).toBe("report");
+});
+test("T9 文字列としてマークアップを表示", async ({ page, context }) => {
+  const literal = "<img onerror> & <details>text</details>";
+  await setup(context);
+  await routeApi(page, "/preview", (route) =>
+    route.fulfill({
+      json: { ...formatted, body: literal },
+      headers: corsHeaders,
+    }),
+  );
+  await open(page);
+  await fill(page, literal);
+  await expect(pick(page, "preview-body")).toHaveText(literal);
+  await expect(pick(page, "preview-body").locator("img,details")).toHaveCount(
+    0,
+  );
+});
+test("T9 previewエラー時の再試行とコピー", async ({ page, context }) => {
+  await setup(context);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await routeApi(page, "/preview", (route) =>
+    route.fulfill({
+      status: 503,
+      json: { outcome: "unknown" },
+      headers: corsHeaders,
+    }),
+  );
+  await open(page);
+  await pick(page, "choice-mac").click();
+  for (const v of ["Example", "Observed", "Steps"]) {
+    await pick(page, "answer").fill(v);
+    await pick(page, "next").click();
+  }
+  await pick(page, "skip").click();
+  await pick(page, "skip").click();
+  await pick(page, "answer").fill("macOS");
+  await pick(page, "next").click();
+  await pick(page, "skip").click();
+  await pick(page, "skip").click();
+  await expect(pick(page, "retry")).toBeVisible();
+  await expect(pick(page, "submit")).toHaveCount(0);
+  await expect(
+    page.getByText("届いたか確認できませんでした。", { exact: false }),
+  ).toHaveCount(0);
+  await pick(page, "copy").click();
+  await expect
+    .poll(() => page.evaluate("navigator.clipboard.readText()"))
+    .toBe(
+      config.apps[0].questions
+        .map(
+          (q) =>
+            q.ja +
+            "\n" +
+            ((
+              {
+                platform: "Mac",
+                summary: "Example",
+                what: "Observed",
+                steps: "Steps",
+                os: "macOS",
+              } as Record<string, string>
+            )[q.id] ?? "（飛ばした）"),
+        )
+        .join("\n\n"),
+    );
+  await page.unroute(api + "/preview");
+  await pick(page, "retry").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+});
+test("T9 preview 45秒タイムアウト", async ({ page, context }) => {
+  await setup(context);
+  await page.clock.install();
+  await routeApi(page, "/preview", async (route) => {
+    await new Promise<void>((resolve) => {
+      page.once("close", () => resolve());
+    });
+    await route.abort().catch(() => {});
+  });
+  await open(page);
+  await pick(page, "choice-mac").click();
+  for (const v of ["Example", "Observed", "Steps"]) {
+    await pick(page, "answer").fill(v);
+    await pick(page, "next").click();
+  }
+  await pick(page, "skip").click();
+  await pick(page, "skip").click();
+  await pick(page, "answer").fill("macOS");
+  await pick(page, "next").click();
+  await pick(page, "skip").click();
+  await pick(page, "skip").click();
+  await page.clock.fastForward(45001);
+  await expect(pick(page, "retry")).toBeVisible();
+  await expect(pick(page, "submit")).toHaveCount(0);
+  await expect(
+    page.getByText("届いたか確認できませんでした。", { exact: false }),
+  ).toHaveCount(0);
+});
+test("T10 成功・受付番号・リンク・下書き削除", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expectReceipt(page);
+  await expect(
+    page.getByRole("link", { name: "Issue を開く" }),
+  ).toHaveAttribute("href", success.issueUrl);
+  expect(await page.evaluate(`localStorage.getItem("${storage}")`)).toBeNull();
+});
+test("T10 許可範囲外のIssue URLを表示しない", async ({ page, context }) => {
+  await setup(context);
+  await mockReport(page, 201, {
+    ...success,
+    issueUrl: "https://example.invalid/issue",
+  });
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expectReceipt(page);
+  await expect(page.getByRole("link", { name: "Issue を開く" })).toHaveCount(0);
+});
+for (const [name, status, body, expected] of [
+  [
+    "400",
+    400,
+    { outcome: "not_created", reason: "invalid_field", field: "summary" },
+    "入力を確認",
+  ],
+  ["403", 403, { outcome: "not_created", reason: "forbidden" }, "判定に失敗"],
+  [
+    "409",
+    409,
+    { outcome: "not_created", reason: "preview_changed" },
+    "確認した内容",
+  ],
+  [
+    "429 IP",
+    429,
+    { outcome: "not_created", reason: "ip_limit", retryAfterSeconds: 60 },
+    "あと 1 分",
+  ],
+  [
+    "429 日上限",
+    429,
+    { outcome: "not_created", reason: "daily_limit" },
+    "午前9時",
+  ],
+  [
+    "502",
+    502,
+    { outcome: "unknown", reason: "github_create" },
+    "送信できません",
+  ],
+  [
+    "503",
+    503,
+    { outcome: "unknown", reason: "ledger_service" },
+    "送信できません",
+  ],
+  ["504", 504, { outcome: "unknown", reason: "github_create" }, "届いたか確認"],
+] as const) {
+  test(
+    "T10 " + name + " 下書き保持・判定やり直し・再送成功",
+    async ({ page, context }) => {
+      await setup(context);
+      await mockReport(page, status, body);
+      await open(page);
+      await fill(page);
+      const before = await draft(page);
+      await send(page);
+      await expect(page.getByText(expected, { exact: false })).toBeVisible();
+      expect((await draft(page)).submissionId).toBe(before.submissionId);
+      expect(
+        await page.evaluate<number>("verification.resets"),
+      ).toBeGreaterThan(0);
+      if (status === 400) await pick(page, "return-preview").click();
+      await page.unroute(api + "/reports");
+      await send(page);
+      await expectReceipt(page);
+    },
+  );
+}
+for (const type of ["通信断", "CORSなし基盤1027", "画面45秒タイムアウト"]) {
+  test("T10 " + type + " 結果不明・再送成功", async ({ page, context }) => {
+    await setup(context);
+    if (type === "画面45秒タイムアウト") await page.clock.install();
+    await routeApi(page, "/reports", async (route) => {
+      if (type === "通信断") await route.abort("connectionrefused");
+      else if (type === "CORSなし基盤1027")
+        await route.fulfill({ status: 503, body: "1027" });
+      else {
+        await new Promise<void>((resolve) =>
+          page.once("close", () => resolve()),
+        );
+        await route.abort().catch(() => {});
+      }
+    });
+    await open(page);
+    await fill(page);
+    await send(page);
+    if (type === "画面45秒タイムアウト") await page.clock.fastForward(45001);
+    await expectLocked(page);
+    expect(await page.evaluate<number>("verification.resets")).toBeGreaterThan(
+      0,
+    );
+    await page.unroute(api + "/reports");
+    await send(page);
+    await expectReceipt(page);
+  });
+}
+test("T10 Turnstile 期限切れ・エラーで更新", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await fill(page);
+  await verify(page);
+  await page.evaluate("verification.options['expired-callback']()");
+  await expect(pick(page, "submit")).toBeDisabled();
+  for (let i = 0; i < 3; i++)
+    await page.evaluate("verification.options['error-callback']()");
+  expect(await page.evaluate<number>("verification.resets")).toBe(1);
+  await expect
+    .poll(() => page.evaluate<number>("verification.resets"), {
+      timeout: 10000,
+    })
+    .toBe(2);
+  await page.getByRole("button", { name: "Mock verification" }).click();
+  await expect(pick(page, "submit")).toBeEnabled();
+});
+test("T10 unknown後の再読み込みでも編集不可", async ({ page, context }) => {
+  await setup(context);
+  await mockReport(page, 504, { outcome: "unknown" });
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expectLocked(page);
+  await page.reload();
+  await expectLocked(page);
+});
+for (const [name, status, body, expected] of [
+  ["not_created", 400, { outcome: "not_created" }, "1分"],
+  ["in_progress", 409, { outcome: "in_progress" }, "1分"],
+  [
+    "429 unknown",
+    429,
+    { outcome: "unknown", reason: "daily_limit" },
+    "午前9時",
+  ],
+] as const) {
+  test(
+    "T10 結果不明中 " + name + " を受けても編集不可",
+    async ({ page, context }) => {
+      await setup(context);
+      await mockReport(page, 504, { outcome: "unknown" });
+      await open(page);
+      await fill(page);
+      await send(page);
+      await expectLocked(page);
+      await page.unroute(api + "/reports");
+      await mockReport(page, status, body);
+      await send(page);
+      await expectLocked(page);
+      await expect(page.getByText(expected, { exact: false })).toBeVisible();
+    },
+  );
+}
+test("T10 未送信503 unknown 後は編集可", async ({ page, context }) => {
+  await setup(context);
+  await mockReport(page, 503, { outcome: "unknown" });
+  await open(page);
+  await fill(page);
+  await send(page);
+  expect((await draft(page)).state).toBe("unsent");
+  await expect(pick(page, "back")).toBeVisible();
+});
+test("T10 未送信400の後再読み込みでも編集可", async ({ page, context }) => {
+  await setup(context);
+  await mockReport(page, 400, { outcome: "not_created", field: "summary" });
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expect(pick(page, "answer")).toBeVisible();
+  await page.reload();
+  await expect(pick(page, "back")).toBeVisible();
+});
+test("T10 実Worker unknown後60秒経過の照合でIssue1件", async ({
+  page,
+  context,
+  request,
+}) => {
+  await control(request, "reset");
+  await control(request, "fail-after-create");
+  await setup(context, true);
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expectLocked(page);
+  await control(request, "advance", { ms: 61000 });
+  await send(page);
+  await expectReceipt(page);
+  expect(await (await request.get(api + "/__e2e/issues")).json()).toHaveLength(
+    1,
+  );
+});
+test("T10 新しい報告として送ると新ID", async ({ page, context }) => {
+  await setup(context);
+  await mockReport(page, 504, { outcome: "unknown" });
+  await open(page);
+  await fill(page);
+  const before = await draft(page);
+  await send(page);
+  await expectLocked(page);
+  await pick(page, "new-report").click();
+  expect((await draft(page)).submissionId).not.toBe(before.submissionId);
+  expect((await draft(page)).answers).toEqual(before.answers);
+});
+test("T10 in_progress表示", async ({ page, context }) => {
+  await setup(context);
+  await mockReport(page, 409, { outcome: "in_progress" });
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expectLocked(page);
+  await expect(page.getByText("1分", { exact: false })).toBeVisible();
+});
+test("T10 unknown_exhausted表示・再読込保持", async ({ page, context }) => {
+  await setup(context);
+  await mockReport(page, 504, { outcome: "unknown" });
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expectLocked(page);
+  await page.unroute(api + "/reports");
+  await mockReport(page, 409, { outcome: "unknown_exhausted" });
+  await send(page);
+  await expect(
+    page.getByText("自動では確かめられませんでした", { exact: false }),
+  ).toBeVisible();
+  await expect(pick(page, "submit")).toHaveCount(0);
+  await page.reload();
+  await expectLocked(page);
+  expect((await draft(page)).state).toBe("exhausted");
+});
+test("T10 existing 内容変更", async ({ page, context }) => {
+  await setup(context);
+  await mockReport(page, 200, {
+    ...success,
+    outcome: "existing",
+    contentChanged: true,
+  });
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expectReceipt(page);
+  await expect(page.getByText("前の内容で届いています。")).toBeVisible();
+});
+test("T10 30日超過で新しいID・注意表示", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await fill(page);
+  const before = await draft(page);
+  await page.evaluate(
+    `const d = JSON.parse(localStorage.getItem("${storage}")); d.idAt -= 31*86400000; localStorage.setItem("${storage}",JSON.stringify(d));`,
+  );
+  await page.reload();
+  await send(page);
+  await expect(page.getByText("30日", { exact: false })).toBeVisible();
+  expect((await draft(page)).submissionId).not.toBe(before.submissionId);
+  await send(page);
+  await expectReceipt(page);
+});
+for (const state of ["not_created", "unknown", "unknown_exhausted"]) {
+  test("T10 " + state + " 本文コピー完全一致", async ({ page, context }) => {
+    await setup(context);
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    await open(page);
+    await fill(page);
+    const exact =
+      (await pick(page, "preview-title").textContent()) +
+      "\n\n" +
+      (await pick(page, "preview-body").textContent());
+    await mockReport(
+      page,
+      state === "not_created" ? 403 : state === "unknown" ? 504 : 409,
+      { outcome: state },
+    );
+    await send(page);
+    await pick(page, "copy").click();
+    await expect
+      .poll(() => page.evaluate("navigator.clipboard.readText()"))
+      .toBe(exact);
+  });
+}
+test("T10 二度押しで送信一回", async ({ page, context }) => {
+  await setup(context);
+  let calls = 0;
+  await routeApi(page, "/reports", async (route) => {
+    calls++;
+    await route.fulfill({
+      status: 201,
+      json: success,
+      headers: corsHeaders,
+    });
+  });
+  await open(page);
+  await fill(page);
+  await verify(page);
+  await pick(page, "submit").evaluate((n) => {
+    (n as unknown as { click(): void }).click();
+    (n as unknown as { click(): void }).click();
+  });
+  await expectReceipt(page);
+  expect(calls).toBe(1);
+});
+test("T10 送信中に閉じて開き直すと結果不明", async ({ page, context }) => {
+  await setup(context);
+  await routeApi(page, "/reports", async (route) => {
+    await new Promise<void>((resolve) => page.once("close", () => resolve()));
+    await route.abort().catch(() => {});
+  });
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expect.poll(async () => (await draft(page)).sending).toBe(true);
+  await page.close();
+  const reopened = await context.newPage();
+  await open(reopened);
+  await expectLocked(reopened);
+  expect((await draft(reopened)).sending).toBe(false);
+});
+test("T10 apps失敗と既定Issues", async ({ page, context }) => {
+  await setup(context);
+  await routeApi(page, "/apps", (route) => route.abort());
+  await page.goto("/report/");
+  await expect(
+    page.getByText("受付画面を使えません。", { exact: false }),
+  ).toBeVisible();
+  await expect(page.getByRole("link", { name: "Issues 一覧" })).toHaveAttribute(
+    "href",
+    "https://github.com/oud0n/laploupe/issues",
+  );
+});
+
+test("T10 Chrome再起動後も結果不明を保持", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "report-e2e-"));
+  let browserContext: BrowserContext | undefined;
+  try {
+    browserContext = await chromium.launchPersistentContext(dir, {
+      channel: "chrome",
+      locale: "ja-JP",
+      baseURL: "http://127.0.0.1:8765",
+    });
+    await setup(browserContext);
+    const first = browserContext.pages()[0];
+    await mockReport(first, 504, { outcome: "unknown" });
+    await open(first);
+    await fill(first);
+    await send(first);
+    await expectLocked(first);
+    const before = await draft(first);
+    await browserContext.close();
+    browserContext = await chromium.launchPersistentContext(dir, {
+      channel: "chrome",
+      locale: "ja-JP",
+      baseURL: "http://127.0.0.1:8765",
+    });
+    await setup(browserContext);
+    const second = browserContext.pages()[0];
+    await open(second);
+    await expectLocked(second);
+    expect(await draft(second)).toEqual(before);
+  } finally {
+    await browserContext?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("T8 任意を含む全質問に入力", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await pick(page, "choice-mac").click();
+  for (const value of [
+    "Summary",
+    "Observed",
+    "Steps",
+    "Expected",
+    "1.0",
+    "macOS",
+    "Mac mini",
+    "GPS",
+  ]) {
+    await pick(page, "answer").fill(value);
+    await pick(page, "next").click();
+  }
+  await expect(pick(page, "preview-title")).toBeVisible();
+  expect(Object.values((await draft(page)).answers)).toEqual([
+    "mac",
+    "Summary",
+    "Observed",
+    "Steps",
+    "Expected",
+    "1.0",
+    "macOS",
+    "Mac mini",
+    "GPS",
+  ]);
+});
+test("T8 必須空白とUnicodeコードポイント上限", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await pick(page, "choice-mac").click();
+  await pick(page, "answer").fill("  ");
+  await pick(page, "next").click();
+  await expect(pick(page, "answer-error")).not.toHaveText("");
+  await pick(page, "answer").fill("😀".repeat(81));
+  await pick(page, "next").click();
+  await expect(pick(page, "answer-error")).not.toHaveText("");
+  await pick(page, "answer").fill(" " + "😀".repeat(80) + " ");
+  await pick(page, "next").click();
+  expect((await draft(page)).answers.summary).toBe("😀".repeat(80));
+});
+test("T10 Turnstile読み込み不可の案内", async ({ page, context }) => {
+  await setup(context);
+  await page.route("https://challenges.cloudflare.com/**", (route) =>
+    route.abort(),
+  );
+  await open(page);
+  await fill(page);
+  await expect(
+    page.getByText("判定を読み込めません。", { exact: false }),
+  ).toBeVisible();
+  await expect(pick(page, "submit")).toBeDisabled();
+});
+test("T10 429 unknownの再開案内は再読み込み後も保持", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await mockReport(page, 429, { outcome: "unknown", reason: "daily_limit" });
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expectLocked(page);
+  await page.reload();
+  await expectLocked(page);
+  await expect(page.getByText("午前9時", { exact: false })).toBeVisible();
+});

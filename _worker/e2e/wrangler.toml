@@ -1,0 +1,32 @@
+name = "intake-worker-e2e"
+main = "worker.ts"
+compatibility_date = "2026-08-15"
+workers_dev = false
+send_metrics = false
+
+[observability]
+enabled = false
+
+[vars]
+REPO_LAPLOUPE = "oud0n/report-intake-test"
+ALLOWED_ORIGINS = "http://127.0.0.1:8765"
+TURNSTILE_HOSTNAMES = "localhost,127.0.0.1"
+TURNSTILE_SITEKEY = "1x00000000000000000000AA"
+REPORT_MINUTE_LIMIT = "1"
+REPORT_HOUR_LIMIT = "5"
+PREVIEW_MINUTE_LIMIT = "10"
+DAILY_LIMIT = "30"
+RECONCILE_LIMIT = "3"
+
+[[durable_objects.bindings]]
+name = "LEDGER"
+class_name = "IntakeLedger"
+
+[[durable_objects.bindings]]
+name = "PREVIEW_LIMITER"
+class_name = "PreviewLimiter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["IntakeLedger", "PreviewLimiter"]
+

@@ -87,3 +87,70 @@ a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-
 @media (max-width: 36rem) {
   .product-page .downloads { grid-template-columns: 1fr; gap: 1rem; }
 }
+
+/* Report form: scoped to the intake page only. */
+.report-page {
+  --success: #2f6844;
+  --danger: #a52c3e;
+  --on-accent: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  .report-page {
+    --success: #91bf9c;
+    --danger: #e58d9b;
+    --on-accent: #1f2129;
+  }
+}
+.report-page button, .report-page input, .report-page textarea {
+  font: inherit;
+  box-sizing: border-box;
+}
+.report-page button {
+  min-height: 44px;
+  min-width: 44px;
+  padding: .45rem .9rem;
+  border: 1px solid var(--accent);
+  border-radius: .65rem;
+  background: var(--surface);
+  color: var(--accent);
+  cursor: pointer;
+}
+.report-page button.primary, .report-page button[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.report-page button:disabled { opacity: .65; cursor: not-allowed; }
+.report-page button:focus-visible, .report-page input:focus-visible,
+.report-page textarea:focus-visible, .report-page a:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+.report-page .report-actions { display: flex; flex-wrap: wrap; gap: .65rem; margin-top: 1rem; }
+.report-page .report-log { display: grid; gap: .8rem; }
+.report-page .report-question { background: var(--surface); padding: .8rem 1rem; border-radius: 1rem; margin: 0; max-width: 90%; }
+.report-page .report-answer { border: 1px solid var(--accent); padding: .6rem .9rem; border-radius: 1rem; margin-left: auto; max-width: 90%; overflow-wrap: anywhere; white-space: pre-wrap; }
+.report-page .report-answer p { margin: 0; }
+.report-page .report-answer button { margin-top: .5rem; }
+.report-page .report-input { display: block; width: 100%; min-height: 44px; padding: .6rem; background: var(--surface); color: var(--text-primary); border: 1px solid var(--text-secondary); border-radius: .5rem; }
+.report-page textarea { min-height: 7rem; resize: vertical; }
+.report-page .report-error { color: var(--danger); }
+.report-page .report-success { color: var(--success); }
+.report-page .report-preview { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; border: 1px solid var(--text-secondary); padding: .75rem; border-radius: .5rem; }
+.report-page .report-checkbox { min-height: 44px; display: flex; align-items: center; gap: .6rem; }
+.report-page .report-checkbox input { width: 1.3rem; height: 1.3rem; accent-color: var(--accent); }
+.report-page .report-honeypot { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.report-page .report-reference { overflow-wrap: anywhere; }
+.report-page .report-notice a { color: inherit; }
+.report-page .report-notice { font-weight: 400; margin-bottom: 1rem; }
+.report-page .report-turnstile { max-width: 100%; overflow: auto; margin-top: .8rem; }
+@media (max-width: 36rem) {
+  .report-page main { padding-top: 1rem; }
+  .report-page .report-actions button { flex: 1 1 auto; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .report-page *, .report-page *::before, .report-page *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

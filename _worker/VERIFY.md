@@ -1,6 +1,6 @@
 # intake-worker 検証仕様
 対象: SPEC.md（更新 2026-11-29）
-実行: `cd _worker && npm test`、`npx tsc --noEmit`、`npx wrangler deploy --dry-run --env staging`・`--env production`（S3 で用意）
+実行: `cd _worker && npm test`、`npx tsc --noEmit`、`npx wrangler deploy --dry-run --env staging`・`--env production`（S3 で用意）、`npm run e2e`（S4、`e2e/`・`playwright.config.ts`）
 環境: Vitest＋`@cloudflare/vitest-pool-workers`（GitHub・Turnstile は模擬、時計は差し替え）、`wrangler dev`、試験の環境（S7）、本番（S8）
 
 ## ケース
@@ -29,3 +29,5 @@
 
 ## 実行証拠
 - 正本: 持ち主の手元の `notes/tasks/bug-report-intake/TASKS.json` と `work/bug-report-intake-qa/`
+
+- S4: T8〜T11 の対応は `../_docs/report-ui/VERIFY.md`。E2E の実 Worker の入口と模擬外部サービスは `e2e/worker.ts` に限定。T16 の型検査・リンタ・整形には E2E も含め、`assets/report.js` は Prettier と `node --check` で確認。

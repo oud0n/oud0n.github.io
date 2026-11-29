@@ -5,3 +5,6 @@ node_modules/
 SPEC.md
 VERIFY.md
 .dev.vars*
+test-results/
+playwright-report/
+e2e/.wrangler/

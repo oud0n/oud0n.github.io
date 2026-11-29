@@ -5,9 +5,10 @@
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint .",
-    "format:check": "prettier --check .",
-    "dry-run": "wrangler deploy --dry-run --env staging && wrangler deploy --dry-run --env production"
+    "lint": "eslint . && node --check ../assets/report.js",
+    "format:check": "prettier --check . ../assets/report.js",
+    "dry-run": "wrangler deploy --dry-run --env staging && wrangler deploy --dry-run --env production",
+    "e2e": "playwright test"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "0.23.0",

@@ -2,6 +2,7 @@
 .DS_Store
 _worker/node_modules/
 _worker/.wrangler/
+_worker/e2e/.wrangler/
 _worker/.staging-assets/
 _worker/test-results/
 _worker/playwright-report/

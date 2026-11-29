@@ -6,5 +6,5 @@
 
 | 名前 | 場所 | 目的（1行） | 使う |
 |---|---|---|---|
-| report-ui | `report/`・`assets/report.js`・`assets/site.css`（`.report-page`）。仕様は `_docs/report-ui/` | 質問に順に答え、確認して送り、結果を出す受付画面 | intake-worker |
+| report-ui | `report/`・`assets/report.js`・`assets/site.css`（`.report-page`）。仕様は `_docs/report-ui/`、E2E は `_worker/e2e/` | 質問に順に答え、確認して送り、結果を出す受付画面 | intake-worker |
 | intake-worker | `_worker/` | 入力を検査・整形し、Bot・連投を防ぎ、受付台帳で二重投稿を防いで GitHub に Issue を作る Workers | GitHub API、Turnstile、Durable Objects |
