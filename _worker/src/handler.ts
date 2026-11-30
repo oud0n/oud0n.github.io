@@ -95,7 +95,9 @@ export function createHandler(overrides: Partial<Dependencies> = {}) {
   }
   async function submit(input: unknown, env: Env, ip: string): Promise<Result> {
     const report = validateSubmission(input, deps.apps);
-    if (report.honeypot !== "" || deps.now() - report.startedAt < 3 * SECOND_MS)
+    // A negative value only means the device clock is ahead of ours.
+    const elapsedMs = deps.now() - report.startedAt;
+    if (report.honeypot !== "" || (elapsedMs >= 0 && elapsedMs < 3 * SECOND_MS))
       return failure(403, "forbidden");
     if (
       !(await verifyTurnstile(

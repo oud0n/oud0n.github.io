@@ -1,4 +1,5 @@
 import type { App } from "./apps";
+import { hasVisibleText } from "./format";
 import { failure, InvalidInput } from "./responses";
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -85,7 +86,7 @@ export function validateReport(input: unknown, apps: readonly App[]): Report {
     const raw = input.answers[question.id];
     if (raw === undefined && !question.required) continue;
     if (typeof raw !== "string") return invalid(question.id);
-    const answer = raw.trim();
+    const answer = hasVisibleText(raw) ? raw.trim() : "";
     if (!answer && question.required) return invalid(question.id);
     if (!answer) continue;
     if (

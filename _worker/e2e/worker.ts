@@ -2,8 +2,20 @@ import { createHandler } from "../src/handler";
 import type { Env } from "../src/config";
 import type { Fetch } from "../src/external";
 
-export { IntakeLedger } from "../src/ledger";
-export { PreviewLimiter } from "../src/preview-limiter";
+import { ipHash } from "../src/hash";
+import { IntakeLedger as Ledger } from "../src/ledger";
+import { PreviewLimiter as Limiter } from "../src/preview-limiter";
+
+export class IntakeLedger extends Ledger {
+  async keys(): Promise<string[]> {
+    return [...(await this.ctx.storage.list()).keys()];
+  }
+}
+export class PreviewLimiter extends Limiter {
+  async keys(): Promise<string[]> {
+    return [...(await this.ctx.storage.list()).keys()];
+  }
+}
 
 let offset = 0;
 let sequence = 0;
@@ -15,6 +27,7 @@ const issues: {
   body: string;
 }[] = [];
 const now = () => Date.now() + offset;
+const clientIp = () => "192.0.2." + ((sequence % 250) + 1);
 const fetcher: Fetch = async (url, init) => {
   const address = new URL(url);
   // The runtime rejects options it does not support, as the real fetch would.
@@ -112,9 +125,21 @@ export default {
       failAfterCreate = true;
       return Response.json({ ok: true });
     }
+    if (path === "/__e2e/keys") {
+      const ledger = env.LEDGER.getByName(
+        "e2e-" + sequence,
+      ) as unknown as DurableObjectStub<IntakeLedger>;
+      const preview = env.PREVIEW_LIMITER.getByName(
+        await ipHash("mock-ip-key", clientIp()),
+      ) as unknown as DurableObjectStub<PreviewLimiter>;
+      return Response.json({
+        ledger: await ledger.keys(),
+        preview: await preview.keys(),
+      });
+    }
     if (!key) key = await privateKey();
     const headers = new Headers(request.headers);
-    headers.set("CF-Connecting-IP", "192.0.2." + ((sequence % 250) + 1));
+    headers.set("CF-Connecting-IP", clientIp());
     return handler(new Request(request, { headers }), {
       ...env,
       GITHUB_APP_PRIVATE_KEY: key,

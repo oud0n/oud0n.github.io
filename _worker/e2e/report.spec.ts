@@ -118,6 +118,14 @@ async function open(page: Page) {
   await expect(pick(page, "clear")).toBeVisible();
 }
 async function fill(page: Page, summary = "Example", platformSelected = false) {
+  await fillAnswers(page, summary, platformSelected);
+  await expect(pick(page, "preview-title")).toBeVisible();
+}
+async function fillAnswers(
+  page: Page,
+  summary = "Example",
+  platformSelected = false,
+) {
   if (!platformSelected) await pick(page, "choice-mac").click();
   for (const value of [summary, "Observed", "Steps"]) {
     await pick(page, "answer").fill(value);
@@ -129,7 +137,6 @@ async function fill(page: Page, summary = "Example", platformSelected = false) {
   await pick(page, "next").click();
   await pick(page, "skip").click();
   await pick(page, "skip").click();
-  await expect(pick(page, "preview-title")).toBeVisible();
 }
 async function verify(page: Page) {
   await pick(page, "consent").check();
@@ -325,14 +332,24 @@ test("T9 入力前と確認時の注意帯", async ({ page, context }) => {
   const checkNotice = async () => {
     await expect(page.locator(".report-notice")).toHaveCount(1);
     for (const content of [
-      "誰でも読める",
-      "下書き",
-      "IP アドレス",
-      "Cloudflare Workers",
+      "誰でも見られる場所（GitHub）",
+      "下書きを消す",
+      "BOT対策のため、IPアドレスを取得します。公開はしません。",
       "氏名",
-      "report-intake-test",
     ])
-      await expect(page.locator(".report-notice")).toContainText(content);
+      await expect(
+        page.locator(".report-notice li").filter({ hasText: content }),
+      ).toBeVisible();
+    await expect(page.locator(".report-notice li")).toHaveCount(4);
+    const more = page.locator(".report-notice details p");
+    await expect(more.first()).toBeHidden();
+    await page.locator(".report-notice summary").focus();
+    await page.keyboard.press("Enter");
+    await expect(more.first()).toContainText("外部サービス（Cloudflare）");
+    await expect(more.first()).toContainText("1時間を過ぎた記録は使わず");
+    await expect(more.nth(1)).toContainText("report-intake-test");
+    await expect(page.locator(".report-notice a")).toHaveCount(2);
+    await expect(page.locator(".report-notice a").first()).toBeVisible();
   };
   await checkNotice();
   await fill(page);
@@ -1016,4 +1033,183 @@ test("T10 429 unknownの再開案内は再読み込み後も保持", async ({
   await expectLocked(page);
   await expect(page.getByText("午前9時", { exact: false })).toBeVisible();
   await expect(page.getByText("ごくまれに2件", { exact: false })).toBeVisible();
+});
+
+test("T9 注意の英語", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await pick(page, "en").click();
+  const notice = page.locator(".report-notice");
+  for (const text of [
+    "Before you send",
+    "anyone can see it (GitHub)",
+    "Your IP address is collected to prevent bots. It is not published.",
+    "Clear draft",
+  ])
+    await expect(notice.getByText(text, { exact: false })).toBeVisible();
+  await notice.locator("summary").click();
+  await expect(
+    notice.getByText("(Cloudflare)", { exact: false }),
+  ).toBeVisible();
+});
+test("T9 previewの429は待ち時間を出す", async ({ page, context }) => {
+  await setup(context);
+  await routeApi(page, "/preview", (route) =>
+    route.fulfill({
+      status: 429,
+      json: {
+        outcome: "not_created",
+        reason: "ip_limit",
+        retryAfterSeconds: 61,
+      },
+      headers: corsHeaders,
+    }),
+  );
+  await open(page);
+  await fillAnswers(page);
+  await expect(page.getByText("あと 2 分", { exact: false })).toBeVisible();
+  await expect(page.getByText("届いたか", { exact: false })).toHaveCount(0);
+  await page.unroute(api + "/preview");
+  await pick(page, "retry").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+});
+test("T8 入力途中の文字が再読み込みと言語の切り替えで残る", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  await pick(page, "choice-mac").click();
+  await pick(page, "answer").fill("half written");
+  await page.reload();
+  await expect(pick(page, "answer")).toHaveValue("half written");
+  await pick(page, "en").click();
+  await expect(pick(page, "answer")).toHaveValue("half written");
+  await pick(page, "next").click();
+  const saved = await page.evaluate<{
+    pending: object;
+    answers: Record<string, string>;
+  }>(`JSON.parse(localStorage.getItem("${storage}"))`);
+  expect(saved.pending).toEqual({});
+  expect(saved.answers.summary).toBe("half written");
+});
+test("T8 直している途中の再読み込みでその質問に戻る", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  await fill(page);
+  await pick(page, "back").click();
+  await pick(page, "edit-what").click();
+  await pick(page, "answer").fill("rewriting");
+  await page.reload();
+  await expect(pick(page, "answer")).toHaveValue("rewriting");
+  await expect(pick(page, "return-preview")).toBeVisible();
+  expect((await draft(page)).answers.what).toBe("Observed");
+  // Leaving it unfinished must not slip past the preview.
+  await pick(page, "edit-steps").click();
+  await pick(page, "return-preview").click();
+  await expect(pick(page, "answer")).toHaveValue("rewriting");
+  await pick(page, "return-preview").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  expect((await draft(page)).answers.what).toBe("rewriting");
+});
+test("T8 見えない文字だけの必須では進めない", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await pick(page, "choice-mac").click();
+  await pick(page, "answer").fill("\u200b\u2060");
+  await pick(page, "next").click();
+  await expect(pick(page, "answer-error")).not.toHaveText("");
+});
+test("T10 結果不明の間の409は待っても送れないと案内する", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await mockReport(page, 504, { outcome: "unknown" });
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expectLocked(page);
+  await page.unroute(api + "/reports");
+  await mockReport(page, 409, {
+    outcome: "not_created",
+    reason: "preview_changed",
+  });
+  await send(page);
+  const check = async () => {
+    await expect(
+      page.getByText("待っても送れません", { exact: false }),
+    ).toBeVisible();
+    await expect(page.getByText("1分待って", { exact: false })).toHaveCount(0);
+    await expect(pick(page, "submit")).toHaveCount(0);
+    await expect(pick(page, "new-report")).toBeVisible();
+    await expect(pick(page, "copy")).toBeVisible();
+    expect((await draft(page)).state).toBe("unknown");
+  };
+  await check();
+  await page.reload();
+  await check();
+});
+test("T6 wrangler devで実際のalarmにより記録が消える", async ({ request }) => {
+  const keys = async () =>
+    (await (await request.get(api + "/__e2e/keys")).json()) as {
+      ledger: string[];
+      preview: string[];
+    };
+  const post = async (id: string) => {
+    const base = {
+      appId: "laploupe",
+      submissionId: id,
+      answers: {
+        platform: "mac",
+        summary: "Alarm",
+        what: "What",
+        steps: "Steps",
+        os: "macOS",
+      },
+    };
+    const preview = (await (
+      await request.post(api + "/preview", { data: base })
+    ).json()) as { hash: string };
+    const sent = await request.post(api + "/reports", {
+      data: {
+        ...base,
+        consent: true,
+        honeypot: "",
+        startedAt: 0,
+        turnstileToken: "mock-token",
+        hash: preview.hash,
+      },
+    });
+    expect(sent.status()).toBe(201);
+  };
+  const hour = 3600000;
+  await control(request, "reset");
+  // The reset clock runs 5 seconds ahead; records expire about 2 seconds from now.
+  await control(request, "advance", { ms: -hour - 3000 });
+  await post("B".repeat(22));
+  const before = await keys();
+  expect(before.ledger.some((k) => k.startsWith("ip:"))).toBe(true);
+  expect(before.preview).toEqual(["times"]);
+  await expect
+    .poll(
+      async () => {
+        const now = await keys();
+        return (
+          now.ledger.some((k) => k.startsWith("ip:")) || now.preview.length > 0
+        );
+      },
+      { timeout: 15000 },
+    )
+    .toBe(false);
+  expect((await keys()).ledger).toContain("report:" + "B".repeat(22));
+  await control(request, "reset");
+  await control(request, "advance", { ms: -30 * 24 * hour - 3000 });
+  await post("C".repeat(22));
+  await expect
+    .poll(async () => (await keys()).ledger, { timeout: 15000 })
+    .toEqual([]);
 });

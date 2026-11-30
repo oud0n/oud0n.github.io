@@ -9,6 +9,9 @@
   const DEFAULT_ISSUES = "https://github.com/oud0n/laploupe/issues";
   const TURNSTILE_URL =
     "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+  // The same characters the worker drops or spells out when formatting.
+  const INVISIBLE =
+    /[\p{Cc}\u2028\u2029\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/gu;
   const root = document.getElementById("report-root");
   const initialLanguage = navigator.language.toLowerCase().startsWith("ja")
     ? "ja"
@@ -25,6 +28,7 @@
   let busy = false;
   let message;
   let receipt;
+  let previewWaitMinutes;
   let widget;
   let turnstileLoading;
   let turnstileRetry;
@@ -82,6 +86,8 @@
     return {
       appId,
       answers,
+      // Text typed but not yet confirmed, by question.
+      pending: {},
       language,
       startedAt: now,
       idAt: now,
@@ -100,10 +106,13 @@
       /^[a-f0-9]{64}$/.test(value.hash)
     );
   }
+  function cleanAnswer(text) {
+    return text.replace(INVISIBLE, "").trim() ? text.trim() : "";
+  }
   function validAnswer(q, answer) {
     return (
       typeof answer === "string" &&
-      (!answer.trim()
+      (!cleanAnswer(answer)
         ? !q.required
         : q.type === "choice"
           ? q.choices.some((c) => c.value === answer)
@@ -134,7 +143,19 @@
       !validPreview(value.sent)
     )
       return false;
+    if (value.stale !== undefined && typeof value.stale !== "boolean")
+      return false;
     const app = config.apps.find((a) => a.id === value.appId);
+    if (
+      !value.pending ||
+      typeof value.pending !== "object" ||
+      Array.isArray(value.pending) ||
+      !Object.entries(value.pending).every(
+        ([id, text]) =>
+          typeof text === "string" && app?.questions.some((q) => q.id === id),
+      )
+    )
+      return false;
     if (!app)
       return (
         value.appId === "" &&
@@ -264,28 +285,48 @@
     const name = repo
       .replaceAll("https://github.com/", "")
       .replaceAll("/issues", "");
+    node.append(
+      el(
+        "p",
+        tr("⚠ 送る前にご確認ください", "⚠ Before you send"),
+        "report-notice-title",
+      ),
+    );
+    const list = el("ul");
     for (const line of [
       tr(
-        "⚠ 送った内容は GitHub の Issue として誰でも読める形で公開されます。投稿先: " +
-          name,
-        "⚠ Your report will be posted as a public GitHub issue in " +
-          name +
-          ".",
+        "送った内容は、誰でも見られる場所（GitHub）に公開されます。",
+        "Your report will be posted where anyone can see it (GitHub).",
       ),
       tr(
-        "氏名・メールアドレス・住所・位置が分かる情報（走行ログの座標など）を書かないでください。",
-        "Do not include names, email addresses, addresses or location information (such as GPS log coordinates).",
+        "氏名・メールアドレス・住所・走行場所の座標など、個人が分かる情報は書かないでください。",
+        "Do not include anything that identifies a person, such as names, email addresses, home addresses or the coordinates of where you drove.",
       ),
       tr(
-        "下書きは端末のブラウザに残り、送り終えるか「下書きを消す」で消えます。共用端末では送ったあとに確かめてください。",
-        "Drafts remain in this browser until you submit successfully or clear the draft. Check afterward on shared devices.",
+        "BOT対策のため、IPアドレスを取得します。公開はしません。",
+        "Your IP address is collected to prevent bots. It is not published.",
       ),
       tr(
-        "確認時と送信時に入力内容が Cloudflare Workers に送られます。そのたびに迷惑対策のため IP アドレスを使います。Turnstile は Cloudflare がブラウザの情報を使って Bot 判定します。IP は Issue に載せず、秘密鍵つきのハッシュで数え、1時間後は使わず、その後の削除処理で消します。",
-        "Your answers are sent to Cloudflare Workers for preview and submission. Each time, your IP address is used for spam prevention. Cloudflare Turnstile uses browser information to detect bots. IP addresses are not posted to issues; keyed hashes are used for counting, no longer used after one hour, and subsequently deleted.",
+        "入力した内容はこのブラウザに残り、送信が終わるか「下書きを消す」を押すと消えます。",
+        "What you enter stays in this browser until the report is sent or you press “Clear draft”.",
       ),
     ])
-      node.append(el("p", line));
+      list.append(el("li", line));
+    const details = el("details");
+    details.append(
+      el(
+        "summary",
+        tr("情報の扱いについて", "How your information is handled"),
+      ),
+      el(
+        "p",
+        tr(
+          "入力内容とIPアドレスは、確認画面を表示するときと送信するときに、外部サービス（Cloudflare）で処理されます。BOTかどうかの判定には、ブラウザの情報も使われます。IPアドレスはそのままでは保存せず、別の値に変換して送信回数を数えるために使います。1時間を過ぎた記録は使わず、その後に削除します。",
+          "Your answers and IP address are processed by an external service (Cloudflare) when the review screen is shown and when you send. Browser information is also used to check for bots. Your IP address is not stored as is; it is converted to another value and used to count submissions. Records older than one hour are not used and are deleted afterward.",
+        ),
+      ),
+      el("p", tr("投稿先：", "Posted to: ") + name),
+    );
     const privacy = el("p");
     privacy.append(
       link(
@@ -298,7 +339,8 @@
         "https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement",
       ),
     );
-    node.append(privacy);
+    details.append(privacy);
+    node.append(list, details);
     return node;
   }
   function focusCurrent() {
@@ -324,18 +366,27 @@
       );
       return;
     }
-    draft.answers[q.id] = value.trim();
+    draft.answers[q.id] = cleanAnswer(value);
+    delete draft.pending[q.id];
     draft.sent = null;
     save();
     if (editing && firstMissing() === -1) {
       if (questionIndex + 1 < questions().length)
         setQuestion(questionIndex + 1, true);
-      else void makePreview();
+      else toPreview();
     } else {
       const next = firstMissing();
-      if (next === -1) void makePreview();
+      if (next === -1) toPreview();
       else setQuestion(next);
     }
+  }
+  // Unconfirmed text is never sent, so it must be settled before the preview.
+  function toPreview() {
+    const index = questions().findIndex((q) =>
+      Object.hasOwn(draft.pending, q.id),
+    );
+    if (index === -1) void makePreview();
+    else setQuestion(index, true);
   }
   function displayAnswer(q, value) {
     if (!value) return tr("（飛ばした）", "(Skipped)");
@@ -405,7 +456,13 @@
         "report-input",
       );
       input.id = "answer";
-      input.value = draft.answers[q.id] ?? "";
+      input.value = draft.pending[q.id] ?? draft.answers[q.id] ?? "";
+      input.addEventListener("input", () => {
+        if (input.value === (draft.answers[q.id] ?? ""))
+          delete draft.pending[q.id];
+        else draft.pending[q.id] = input.value;
+        save();
+      });
       input.setAttribute("aria-labelledby", "question-label");
       input.setAttribute("data-current", "");
       panel.insertBefore(input, controls);
@@ -445,10 +502,11 @@
             );
             return;
           }
-          if (input) draft.answers[q.id] = input.value.trim();
+          if (input) draft.answers[q.id] = cleanAnswer(input.value);
+          delete draft.pending[q.id];
           draft.sent = null;
           save();
-          void makePreview();
+          toPreview();
         },
         controls,
         "return-preview",
@@ -501,8 +559,11 @@
     token = "";
     message = nextMessage;
     render();
+    previewWaitMinutes = undefined;
     try {
       const result = await request("/preview", payload());
+      if (result.status === 429 && result.data?.retryAfterSeconds > 0)
+        previewWaitMinutes = Math.ceil(result.data.retryAfterSeconds / 60);
       if (!result.ok || !validPreview(result.data))
         throw new Error("Preview unavailable");
       preview = result.data;
@@ -667,7 +728,14 @@
     return true;
   }
   async function submit() {
-    if (busy || !consent || !token || !preview || draft.state === "exhausted")
+    if (
+      busy ||
+      !consent ||
+      !token ||
+      !preview ||
+      draft.stale ||
+      draft.state === "exhausted"
+    )
       return;
     if (rotateExpiredId()) {
       await makePreview();
@@ -731,6 +799,13 @@
         ),
       };
       message = { status: result.status, ...response };
+      // The stored report can no longer match what the worker would post.
+      if (
+        draft.state === "unknown" &&
+        result.status === 409 &&
+        outcome === "not_created"
+      )
+        draft.stale = true;
       draft.dailyLimit =
         draft.state === "unknown" &&
         result.status === 429 &&
@@ -769,6 +844,11 @@
       text = tr(
         "届いたかを自動では確かめられませんでした。Issues 一覧で確かめ、見当たらなければ新しい報告として送ってください。",
         "Automatic reconciliation is exhausted. Check the issues list; if not found, send a new report.",
+      );
+    else if (locked() && draft.stale)
+      text = tr(
+        "届いたか確認できませんでした。受付側が更新されたため、待っても送れません。Issues 一覧で確かめ、見当たらなければ新しい報告として送ってください。",
+        "Could not confirm whether your report arrived. The service was updated, so waiting will not help. Check the issues list; if not found, send a new report.",
       );
     else if (locked()) {
       text = tr(
@@ -900,7 +980,7 @@
         "back",
       );
     copyButton(controls);
-    if (draft.state !== "exhausted") {
+    if (draft.state !== "exhausted" && !draft.stale) {
       const label = el(
         "label",
         tr("公開されることを理解しました", "I understand this will be public"),
@@ -1068,7 +1148,17 @@
       root.append(
         focusable(
           "p",
-          tr("確認画面を作れませんでした。", "Could not prepare preview."),
+          tr("確認画面を作れませんでした。", "Could not prepare preview.") +
+            (previewWaitMinutes
+              ? tr(
+                  " 短い時間に確認しすぎました。あと " +
+                    previewWaitMinutes +
+                    " 分待って再試行してください。",
+                  " Too many previews in a short time. Wait " +
+                    previewWaitMinutes +
+                    " minute(s) and retry.",
+                )
+              : ""),
           "report-error",
         ),
       );
@@ -1096,15 +1186,13 @@
   }
   for (const lang of ["ja", "en"])
     document.getElementById(lang).addEventListener("click", () => {
+      dismissNotices();
       language = lang;
       if (draft) {
         draft.language = lang;
         save();
       }
-      const pending = document.getElementById("answer")?.value;
       render();
-      if (pending !== undefined && document.getElementById("answer"))
-        document.getElementById("answer").value = pending;
     });
   async function initialize() {
     render();
@@ -1126,6 +1214,11 @@
         preview = draft.sent;
         screen = "preview";
         render();
+      } else if (Object.keys(draft.pending).length) {
+        const index = questions().findIndex((q) =>
+          Object.hasOwn(draft.pending, q.id),
+        );
+        setQuestion(index, Object.hasOwn(draft.answers, questions()[index].id));
       } else if (selectedApp() && firstMissing() === -1) await makePreview();
       else setQuestion(Math.max(0, firstMissing()));
     } catch {

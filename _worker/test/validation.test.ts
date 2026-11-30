@@ -192,3 +192,24 @@ test("T1 任意項目なし", async () => {
   const p = await f.payload({ answers: standardAnswers });
   expect((await f.request("/preview", p)).status).toBe(200);
 });
+
+test.each(["\u200b", "\u2060\u0007 ", "\u202e\n\ufeff"])(
+  "T1 見えない文字だけの必須は400・任意は空欄",
+  async (text) => {
+    const f = makeFixture();
+    const preview = (answers: Record<string, string>) =>
+      f.request("/preview", {
+        appId: "laploupe",
+        submissionId: "A".repeat(22),
+        answers: { ...standardAnswers, ...answers },
+      });
+    const required = await preview({ summary: text });
+    expect(required.status).toBe(400);
+    expect(await required.json()).toMatchObject({ field: "summary" });
+    const optional = await preview({ expected: text });
+    expect(optional.status).toBe(200);
+    expect((await optional.json<{ body: string }>()).body).not.toContain(
+      "本来どうなってほしかったか",
+    );
+  },
+);

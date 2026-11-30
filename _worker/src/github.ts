@@ -223,6 +223,7 @@ export class GithubClient {
                 ) {
                   found = issueFrom(item);
                   if (!found) throw new Error("list_issue_shape");
+                  break;
                 }
               }
               pages++;

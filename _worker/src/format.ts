@@ -8,6 +8,10 @@ const titleControls = /[\p{Cc}\u2028\u2029]/gu;
 // Control characters are intentionally matched and removed from untrusted text.
 // eslint-disable-next-line no-control-regex
 const bodyControls = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu;
+// Text that would be empty once the characters below are dropped is no answer.
+export function hasVisibleText(value: string): boolean {
+  return value.replace(titleControls, "").replace(invisible, "").trim() !== "";
+}
 export function marker(submissionId: string): string {
   return `受付窓口から送信 / Sent via the report form（照合用 / ref: ${submissionId}）`;
 }

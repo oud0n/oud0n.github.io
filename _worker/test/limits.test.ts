@@ -356,3 +356,15 @@ test("T6 実際のalarmの発火で送信IDと日付の件数が消える", asyn
     )
     .toBe(0);
 }, 12000);
+
+test.each([
+  [-60000, 201],
+  [-1, 201],
+  [0, 403],
+  [2999, 403],
+  [3000, 201],
+])("T6 入力時間の差 %iミリ秒は%i", async (elapsed, status) => {
+  const f = makeFixture();
+  const p = await f.payload({ startedAt: f.now() - elapsed });
+  expect((await f.send(p)).status).toBe(status);
+});
