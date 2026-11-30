@@ -45,6 +45,15 @@ export const apps: readonly App[] = [
         ],
       },
       {
+        id: "os",
+        ja: "そのバージョン（例：macOS 27.2、iOS 27.1。ブラウザ版は OS とブラウザの名前も）",
+        en: "Its version (e.g. macOS 27.2, iOS 27.1; for web, include the OS and browser names)",
+        heading: { ja: "OS とそのバージョン", en: "OS and version" },
+        required: true,
+        type: "line",
+        maxLength: 80,
+      },
+      {
         id: "summary",
         ja: "何が起きたか、一言で",
         en: "Summary",
@@ -84,14 +93,6 @@ export const apps: readonly App[] = [
         required: false,
         type: "line",
         maxLength: 40,
-      },
-      {
-        id: "os",
-        ja: "OS とそのバージョン（ブラウザ版はブラウザ名も）",
-        en: "OS and version (browser name for web)",
-        required: true,
-        type: "line",
-        maxLength: 80,
       },
       {
         id: "device",

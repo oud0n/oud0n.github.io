@@ -692,7 +692,9 @@
             updateSubmit();
             turnstileRetry ??= setTimeout(() => {
               turnstileRetry = undefined;
-              if (container.isConnected) resetWidget();
+              if (!container.isConnected) return;
+              document.getElementById("turnstile-status").textContent = "";
+              resetWidget();
             }, TURNSTILE_RETRY_MS);
           }
         },

@@ -67,6 +67,17 @@ test("T3 日英併記・任意空欄なし・照合行", async () => {
   expect(body).not.toContain("Expected behavior");
   expect(body.endsWith(marker(p.submissionId))).toBe(true);
 });
+test("T3 OSのバージョンは2番目で見出しだけで意味が通る", async () => {
+  const f = makeFixture();
+  const p = await f.payload();
+  const { body } = formatReport(validateReport(p, apps));
+  const headings = body.split("\n").filter((line) => line.startsWith("### "));
+  expect(headings.slice(0, 3)).toEqual([
+    "### どの環境で使っていますか / Which platform are you using?",
+    "### OS とそのバージョン / OS and version",
+    "### 何が起きたか、一言で / Summary",
+  ]);
+});
 test("T3 previewからreportsの件名・本文が完全に一致", async () => {
   const f = makeFixture();
   const p = await f.payload();

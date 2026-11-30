@@ -127,14 +127,12 @@ async function fillAnswers(
   platformSelected = false,
 ) {
   if (!platformSelected) await pick(page, "choice-mac").click();
-  for (const value of [summary, "Observed", "Steps"]) {
+  for (const value of ["macOS", summary, "Observed", "Steps"]) {
     await pick(page, "answer").fill(value);
     await pick(page, "next").click();
   }
   await pick(page, "skip").click();
   await pick(page, "skip").click();
-  await pick(page, "answer").fill("macOS");
-  await pick(page, "next").click();
   await pick(page, "skip").click();
   await pick(page, "skip").click();
 }
@@ -198,7 +196,7 @@ test("T8 直して続ける・後ろの答えを保持", async ({ page, context 
   await pick(page, "answer").fill("Changed");
   await pick(page, "next").click();
   await expect(pick(page, "answer")).toHaveValue("Observed");
-  expect((await draft(page)).answers.os).toBe("macOS");
+  expect((await draft(page)).answers.steps).toBe("Steps");
 });
 test("T8 直して確認へ戻る", async ({ page, context }) => {
   await setup(context);
@@ -286,19 +284,12 @@ test("T8 キーボードだけで確認と送信", async ({ page, context }) => 
   await open(page);
   await expect(pick(page, "choice-mac")).toBeFocused();
   await page.keyboard.press("Enter");
-  for (const value of ["Example", "Observed", "Steps"]) {
+  for (const value of ["macOS", "Example", "Observed", "Steps"]) {
     await page.keyboard.insertText(value);
     await page.keyboard.press("Tab");
     await page.keyboard.press("Enter");
   }
-  for (let i = 0; i < 2; i++) {
-    await page.keyboard.press("Tab");
-    await page.keyboard.press("Tab");
-    await page.keyboard.press("Enter");
-  }
-  await page.keyboard.insertText("macOS");
-  await page.keyboard.press("Enter");
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 4; i++) {
     await page.keyboard.press("Tab");
     await page.keyboard.press("Tab");
     await page.keyboard.press("Enter");
@@ -411,7 +402,7 @@ test("T9 入力したマークアップは実行されない", async ({ page, co
   await expect(pick(page, "preview-title")).toHaveText(literal);
   await expect(pick(page, "preview-body")).toHaveText(literal);
   await pick(page, "back").click();
-  await expect(page.locator(".report-answer").nth(1)).toContainText(literal);
+  await expect(page.locator(".report-answer").nth(2)).toContainText(literal);
   await page.waitForTimeout(300);
   expect(unexpected).toEqual([]);
   expect(await page.evaluate("window.ran")).toBeUndefined();
@@ -461,14 +452,12 @@ test("T9 previewエラー時の再試行とコピー", async ({ page, context })
   );
   await open(page);
   await pick(page, "choice-mac").click();
-  for (const v of ["Example", "Observed", "Steps"]) {
+  for (const v of ["macOS", "Example", "Observed", "Steps"]) {
     await pick(page, "answer").fill(v);
     await pick(page, "next").click();
   }
   await pick(page, "skip").click();
   await pick(page, "skip").click();
-  await pick(page, "answer").fill("macOS");
-  await pick(page, "next").click();
   await pick(page, "skip").click();
   await pick(page, "skip").click();
   await expect(pick(page, "retry")).toBeVisible();
@@ -512,14 +501,12 @@ test("T9 preview 45秒タイムアウト", async ({ page, context }) => {
   });
   await open(page);
   await pick(page, "choice-mac").click();
-  for (const v of ["Example", "Observed", "Steps"]) {
+  for (const v of ["macOS", "Example", "Observed", "Steps"]) {
     await pick(page, "answer").fill(v);
     await pick(page, "next").click();
   }
   await pick(page, "skip").click();
   await pick(page, "skip").click();
-  await pick(page, "answer").fill("macOS");
-  await pick(page, "next").click();
   await pick(page, "skip").click();
   await pick(page, "skip").click();
   await page.clock.fastForward(45001);
@@ -654,13 +641,31 @@ test("T10 Turnstile 期限切れ・エラーで更新", async ({ page, context }
   for (let i = 0; i < 3; i++)
     await page.evaluate("verification.options['error-callback']()");
   expect(await page.evaluate<number>("verification.resets")).toBe(1);
+  const failed = page.getByText("判定に失敗しました。やり直します。");
+  await expect(failed).toBeVisible();
   await expect
     .poll(() => page.evaluate<number>("verification.resets"), {
       timeout: 10000,
     })
     .toBe(2);
+  await expect(failed).toHaveCount(0);
+  await page.evaluate("verification.options['error-callback']()");
+  await expect(failed).toBeVisible();
   await page.getByRole("button", { name: "Mock verification" }).click();
   await expect(pick(page, "submit")).toBeEnabled();
+});
+test("T8 OSのバージョンは環境のすぐあとに聞く", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await pick(page, "choice-mac").click();
+  await expect(page.locator("#question-label")).toHaveText(
+    "そのバージョン（例：macOS 27.2、iOS 27.1。ブラウザ版は OS とブラウザの名前も）",
+  );
+  await expect(pick(page, "skip")).toHaveCount(0);
+  await pick(page, "en").click();
+  await expect(page.locator("#question-label")).toHaveText(
+    "Its version (e.g. macOS 27.2, iOS 27.1; for web, include the OS and browser names)",
+  );
 });
 test("T10 unknown後の再読み込みでも編集不可", async ({ page, context }) => {
   await setup(context);
@@ -949,12 +954,12 @@ test("T8 任意を含む全質問に入力", async ({ page, context }) => {
   await open(page);
   await pick(page, "choice-mac").click();
   for (const value of [
+    "macOS",
     "Summary",
     "Observed",
     "Steps",
     "Expected",
     "1.0",
-    "macOS",
     "Mac mini",
     "GPS",
   ]) {
@@ -964,12 +969,12 @@ test("T8 任意を含む全質問に入力", async ({ page, context }) => {
   await expect(pick(page, "preview-title")).toBeVisible();
   expect(Object.values((await draft(page)).answers)).toEqual([
     "mac",
+    "macOS",
     "Summary",
     "Observed",
     "Steps",
     "Expected",
     "1.0",
-    "macOS",
     "Mac mini",
     "GPS",
   ]);
@@ -986,7 +991,7 @@ test("T8 必須空白とUnicodeコードポイント上限", async ({ page, cont
   await expect(pick(page, "answer-error")).not.toHaveText("");
   await pick(page, "answer").fill(" " + "😀".repeat(80) + " ");
   await pick(page, "next").click();
-  expect((await draft(page)).answers.summary).toBe("😀".repeat(80));
+  expect((await draft(page)).answers.os).toBe("😀".repeat(80));
 });
 test("T10 Turnstileの読み込み失敗は間隔をあけて自動でやり直す", async ({
   page,
@@ -1107,7 +1112,7 @@ test("T8 入力途中の文字が再読み込みと言語の切り替えで残�
     answers: Record<string, string>;
   }>(`JSON.parse(localStorage.getItem("${storage}"))`);
   expect(saved.pending).toEqual({});
-  expect(saved.answers.summary).toBe("half written");
+  expect(saved.answers.os).toBe("half written");
 });
 test("T8 直している途中の再読み込みでその質問に戻る", async ({
   page,

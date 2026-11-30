@@ -227,7 +227,7 @@ for (const scheme of modes)
         await screenshot("other-tab", second);
         await second.close();
         await page.locator("#choice-mac").click();
-        for (const v of ["Example", "Observed", "Steps"]) {
+        for (const v of ["macOS", "Example", "Observed", "Steps"]) {
           await page.locator("#answer").fill(v);
           const input = await page.locator("#answer").boundingBox();
           expect(input?.height).toBeGreaterThanOrEqual(44);
@@ -236,8 +236,6 @@ for (const scheme of modes)
         }
         await page.locator("#skip").click();
         await page.locator("#skip").click();
-        await page.locator("#answer").fill("macOS");
-        await page.locator("#next").click();
         await page.locator("#skip").click();
         await page.locator("#skip").click();
         await expect(page.locator("#preview-title")).toBeVisible();
