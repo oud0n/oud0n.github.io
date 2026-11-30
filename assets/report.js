@@ -117,6 +117,9 @@
   function cleanAnswer(text) {
     return text.replace(INVISIBLE, "").trim() ? text.trim() : "";
   }
+  function answerLength(text) {
+    return [...text.trim()].length;
+  }
   function validAnswer(q, answer) {
     return (
       typeof answer === "string" &&
@@ -124,7 +127,7 @@
         ? !q.required
         : q.type === "choice"
           ? q.choices.some((c) => c.value === answer)
-          : [...answer.trim()].length <= q.maxLength)
+          : answerLength(answer) <= q.maxLength)
     );
   }
   function validDraft(value) {
@@ -508,17 +511,34 @@
           delete draft.pending[q.id];
         else draft.pending[q.id] = input.value;
         save();
+        showCount();
       });
       input.setAttribute("aria-labelledby", "question-label");
       input.setAttribute("data-current", "");
       panel.insertBefore(input, controls);
-      panel.insertBefore(
-        el(
-          "p",
-          tr(q.maxLength + "字まで", "Up to " + q.maxLength + " characters"),
-        ),
-        controls,
-      );
+      const count = el("p");
+      count.id = "answer-count";
+      input.setAttribute("aria-describedby", count.id);
+      const showCount = () => {
+        const length = answerLength(input.value);
+        const over = length - q.maxLength;
+        const used = length.toLocaleString("en");
+        const limit = q.maxLength.toLocaleString("en");
+        count.textContent =
+          over > 0
+            ? tr(
+                `いま ${used}字／${limit}字まで。あと${over.toLocaleString("en")}字減らしてください。`,
+                `${used} / ${limit} characters. Remove ${over.toLocaleString("en")} to continue.`,
+              )
+            : tr(
+                `いま ${used}字／${limit}字まで`,
+                `${used} / ${limit} characters`,
+              );
+        count.classList.toggle("report-error", over > 0);
+        input.setAttribute("aria-invalid", String(over > 0));
+      };
+      showCount();
+      panel.insertBefore(count, controls);
       button(
         tr("次へ", "Next"),
         () => answer(q, input.value),

@@ -232,6 +232,15 @@ for (const scheme of modes)
           const input = await page.locator("#answer").boundingBox();
           expect(input?.height).toBeGreaterThanOrEqual(44);
           await checkStates();
+          if (v === "macOS") {
+            await page.locator("#answer").fill("x".repeat(3000));
+            await expect(
+              page.locator("#answer-count.report-error"),
+            ).toBeVisible();
+            await checkStates();
+            await screenshot("over-limit");
+            await page.locator("#answer").fill(v);
+          }
           await page.locator("#next").click();
         }
         await page.locator("#skip").click();

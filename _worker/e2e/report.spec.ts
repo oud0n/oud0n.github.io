@@ -1144,6 +1144,49 @@ test("T8 直している途中の再読み込みでその質問に戻る", async
   await expect(pick(page, "preview-title")).toBeVisible();
   expect((await draft(page)).answers.what).toBe("rewriting");
 });
+test("T8 入力欄の字数を出し上限を超えると減らす字数を出す", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  await pick(page, "choice-mac").click();
+  const count = pick(page, "answer-count");
+  const answer = pick(page, "answer");
+  await expect(count).toHaveText("いま 0字／80字まで");
+  await expect(answer).toHaveAttribute("aria-describedby", "answer-count");
+  // Counted like the limit: code points, without the surrounding spaces.
+  await answer.fill(" " + "😀".repeat(80) + " ");
+  await expect(count).toHaveText("いま 80字／80字まで");
+  await expect(count).not.toHaveClass(/report-error/);
+  await expect(answer).toHaveAttribute("aria-invalid", "false");
+  await answer.fill("😀".repeat(83));
+  await expect(count).toHaveText(
+    "いま 83字／80字まで。あと3字減らしてください。",
+  );
+  await expect(count).toHaveClass(/report-error/);
+  await expect(answer).toHaveAttribute("aria-invalid", "true");
+  await page.reload();
+  await expect(count).toHaveText(
+    "いま 83字／80字まで。あと3字減らしてください。",
+  );
+  await pick(page, "en").click();
+  await expect(count).toHaveText("83 / 80 characters. Remove 3 to continue.");
+  await answer.fill("macOS");
+  await expect(count).toHaveText("5 / 80 characters");
+  await pick(page, "ja").click();
+  await pick(page, "next").click();
+  await answer.fill("Summary");
+  await pick(page, "next").click();
+  await answer.fill("x".repeat(2000));
+  await expect(count).toHaveText("いま 2,000字／2,000字まで");
+  await answer.fill("x".repeat(3234));
+  await expect(count).toHaveText(
+    "いま 3,234字／2,000字まで。あと1,234字減らしてください。",
+  );
+  await pick(page, "next").click();
+  await expect(pick(page, "answer-error")).not.toHaveText("");
+});
 test("T8 見えない文字だけの必須では進めない", async ({ page, context }) => {
   await setup(context);
   await open(page);
