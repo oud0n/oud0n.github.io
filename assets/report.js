@@ -5,6 +5,8 @@
   const TIMEOUT_MS = 45000;
   // A persistent widget error fires again right after a reset, so space out retries.
   const TURNSTILE_RETRY_MS = 5000;
+  // Long enough for a reloaded page to let go of its own lock.
+  const TAB_WAIT_MS = 1000;
   const RETENTION_MS = 30 * 86400000;
   const DEFAULT_ISSUES = "https://github.com/oud0n/laploupe/issues";
   const TURNSTILE_URL =
@@ -35,6 +37,11 @@
   // undefined, "visible" until the next operation, then "done".
   let saveNotice;
   let clearNotice;
+  let releaseTab;
+  // Set while the page is kept for history navigation, where another tab may take over.
+  let suspended = false;
+  // Lets a draft that could not be cleared after sending be ignored.
+  let sentId;
 
   // State transitions depend only on the previous draft state and the outcome.
   function restoreState(state, sending) {
@@ -173,7 +180,7 @@
     );
   }
   function save() {
-    if (!draft) return;
+    if (!draft || suspended) return;
     try {
       localStorage.setItem(STORAGE, JSON.stringify(draft));
     } catch {
@@ -181,6 +188,7 @@
     }
   }
   function clearStorage() {
+    if (suspended) return;
     try {
       localStorage.removeItem(STORAGE);
     } catch {
@@ -211,11 +219,40 @@
       clearStorage();
       return null;
     }
+    if (value.submissionId === sentId) return null;
     return {
       ...value,
       ...restoreState(value.state, value.sending),
       ...(value.sending ? { dailyLimit: false } : {}),
     };
+  }
+  // Only one tab may hold the draft. Browsers without Web Locks keep working unguarded.
+  function holdTab() {
+    if (!navigator.locks) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), TAB_WAIT_MS);
+      navigator.locks
+        .request(
+          STORAGE,
+          { signal: controller.signal },
+          () =>
+            new Promise((release) => {
+              clearTimeout(timer);
+              releaseTab = release;
+              resolve(true);
+            }),
+        )
+        .catch(() => {
+          clearTimeout(timer);
+          // A refusal other than the timeout means the lock is unavailable here.
+          resolve(!controller.signal.aborted);
+        });
+    });
+  }
+  function letGoOfTab() {
+    releaseTab?.();
+    releaseTab = undefined;
   }
   function selectedApp() {
     return config?.apps.find((a) => a.id === draft?.appId);
@@ -784,8 +821,10 @@
       result.status < 300
     ) {
       receipt = response;
+      sentId = draft.submissionId;
       clearStorage();
       draft = undefined;
+      letGoOfTab();
       screen = "success";
     } else {
       draft = {
@@ -1045,6 +1084,29 @@
       root.append(el("p", tr("読み込み中…", "Loading…")));
       return;
     }
+    if (screen === "other-tab") {
+      root.append(
+        focusable(
+          "h2",
+          tr("別のタブで開いています", "Already open in another tab"),
+        ),
+        el(
+          "p",
+          tr(
+            "そのタブで続けてください。ここで続けるときは、そのタブを閉じてから「開き直す」を押してください。",
+            "Continue in that tab. To continue here, close it and press “Reopen”.",
+          ),
+        ),
+      );
+      button(
+        tr("開き直す", "Reopen"),
+        () => location.reload(),
+        actions(root),
+        "reopen",
+        true,
+      );
+      return;
+    }
     if (screen === "apps-error") {
       root.append(
         el(
@@ -1128,7 +1190,7 @@
       );
       button(
         tr("新しい報告", "New report"),
-        () => startNew(false),
+        () => void startAfterSuccess(),
         root,
         "new-report",
       );
@@ -1194,8 +1256,45 @@
       }
       render();
     });
+  function showOtherTab() {
+    screen = "other-tab";
+    render();
+    focusCurrent();
+  }
+  async function openDraft() {
+    draft = load() ?? fresh(config.apps.length === 1 ? config.apps[0].id : "");
+    language = draft.language;
+    save();
+    if (locked()) {
+      preview = draft.sent;
+      screen = "preview";
+      render();
+    } else if (Object.keys(draft.pending).length) {
+      const index = questions().findIndex((q) =>
+        Object.hasOwn(draft.pending, q.id),
+      );
+      setQuestion(index, Object.hasOwn(draft.answers, questions()[index].id));
+    } else if (selectedApp() && firstMissing() === -1) await makePreview();
+    else setQuestion(Math.max(0, firstMissing()));
+  }
+  // The tab was let go after sending, so another tab may have started a draft since.
+  async function startAfterSuccess() {
+    if (busy) return;
+    busy = true;
+    const held = await holdTab();
+    busy = false;
+    preview = undefined;
+    receipt = undefined;
+    message = undefined;
+    if (held) await openDraft();
+    else showOtherTab();
+  }
   async function initialize() {
     render();
+    if (!(await holdTab())) {
+      showOtherTab();
+      return;
+    }
     try {
       const result = await request("/apps");
       if (
@@ -1206,25 +1305,22 @@
       )
         throw new Error("Apps unavailable");
       config = result.data;
-      draft =
-        load() ?? fresh(config.apps.length === 1 ? config.apps[0].id : "");
-      language = draft.language;
-      save();
-      if (locked()) {
-        preview = draft.sent;
-        screen = "preview";
-        render();
-      } else if (Object.keys(draft.pending).length) {
-        const index = questions().findIndex((q) =>
-          Object.hasOwn(draft.pending, q.id),
-        );
-        setQuestion(index, Object.hasOwn(draft.answers, questions()[index].id));
-      } else if (selectedApp() && firstMissing() === -1) await makePreview();
-      else setQuestion(Math.max(0, firstMissing()));
+      await openDraft();
     } catch {
       screen = "apps-error";
       render();
     }
   }
+  window.addEventListener("pagehide", (event) => {
+    if (!event.persisted) return;
+    suspended = true;
+    letGoOfTab();
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (!event.persisted) return;
+    // The receipt is shown only once, and that screen holds no draft.
+    if (screen === "success") suspended = false;
+    else location.reload();
+  });
   void initialize();
 })();

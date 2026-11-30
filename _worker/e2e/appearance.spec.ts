@@ -157,9 +157,9 @@ for (const scheme of modes)
             "document.documentElement.scrollWidth <= innerWidth",
           ),
         ).toBe(true);
-        async function screenshot(stage: string) {
+        async function screenshot(stage: string, target = page) {
           const name = "report-" + width + "-" + scheme + "-" + stage + ".png";
-          const image = await page.screenshot({ fullPage: true });
+          const image = await target.screenshot({ fullPage: true });
           try {
             await mkdir(artifactDirectory, { recursive: true });
             await writeFile(join(artifactDirectory, name), image);
@@ -170,8 +170,8 @@ for (const scheme of modes)
           }
         }
         await screenshot("chat");
-        async function checkStates() {
-          const found = await page.evaluate<
+        async function checkStates(target = page) {
+          const found = await target.evaluate<
             { name: string; fg: string; bg: string; min: number }[]
           >(`(() => {
             const background = (node) => {
@@ -197,6 +197,16 @@ for (const scheme of modes)
               pair.name,
             ).toBeGreaterThanOrEqual(pair.min);
         }
+        const second = await context.newPage();
+        await second.emulateMedia({ colorScheme: scheme });
+        await second.setViewportSize({ width, height: 900 });
+        await second.goto("/report/");
+        await expect(second.locator("#reopen")).toBeVisible();
+        await checkStates(second);
+        const reopen = await second.locator("#reopen").boundingBox();
+        expect(reopen?.height).toBeGreaterThanOrEqual(44);
+        await screenshot("other-tab", second);
+        await second.close();
         await page.locator("#choice-mac").click();
         for (const v of ["Example", "Observed", "Steps"]) {
           await page.locator("#answer").fill(v);

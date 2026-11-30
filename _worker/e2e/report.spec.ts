@@ -1213,3 +1213,167 @@ test("T6 wrangler devで実際のalarmにより記録が消える", async ({ req
     .poll(async () => (await keys()).ledger, { timeout: 15000 })
     .toEqual([]);
 });
+
+const otherTab = (page: Page) =>
+  page.getByRole("heading", { name: "別のタブで開いています" });
+const stored = (page: Page) =>
+  page.evaluate<string | null>(`localStorage.getItem("${storage}")`);
+async function expectOtherTab(page: Page) {
+  await expect(otherTab(page)).toBeVisible();
+  await expect(otherTab(page)).toBeFocused();
+  await expect(pick(page, "reopen")).toBeVisible();
+  for (const id of ["answer", "clear", "submit", "choice-mac", "new-report"])
+    await expect(pick(page, id)).toHaveCount(0);
+}
+async function typeSummary(page: Page, text: string) {
+  await pick(page, "choice-mac").click();
+  await pick(page, "answer").fill(text);
+}
+
+test("T8 あとから開いたタブは入力できず先のタブを閉じると続けられる", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  await typeSummary(page, "first tab");
+  const before = await stored(page);
+  const second = await context.newPage();
+  await second.goto("/report/");
+  await expectOtherTab(second);
+  await second.getByRole("button", { name: "English" }).click();
+  await expect(
+    second.getByRole("heading", { name: "Already open in another tab" }),
+  ).toBeVisible();
+  expect(await stored(second)).toBe(before);
+  await second.locator("#reopen").click();
+  await expectOtherTab(second);
+  // The first tab keeps working, including after its own reload.
+  await page.reload();
+  await expect(pick(page, "answer")).toHaveValue("first tab");
+  await pick(page, "answer").fill("first tab, edited");
+  await page.close();
+  await second.locator("#reopen").focus();
+  await second.keyboard.press("Enter");
+  await expect(pick(second, "answer")).toHaveValue("first tab, edited");
+});
+test("T8 画面を離れて戻るとほかのタブの下書きを上書きしない", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  await typeSummary(page, "first tab");
+  const history = (type: string) =>
+    page.evaluate(
+      `window.dispatchEvent(new PageTransitionEvent("${type}", { persisted: true }))`,
+    );
+  await history("pagehide");
+  const second = await context.newPage();
+  await open(second);
+  await expect(pick(second, "answer")).toHaveValue("first tab");
+  await pick(second, "answer").fill("second tab");
+  await pick(page, "answer").fill("late write");
+  await pick(page, "clear").click();
+  expect(await stored(second)).toContain("second tab");
+  await history("pageshow");
+  await expectOtherTab(page);
+  expect(await stored(second)).toContain("second tab");
+});
+for (const [name, init] of [
+  [
+    "無い",
+    'Object.defineProperty(Navigator.prototype, "locks", { get: () => undefined });',
+  ],
+  [
+    "断られる",
+    'LockManager.prototype.request = () => Promise.reject(new DOMException("denied", "SecurityError"));',
+  ],
+])
+  test(
+    "T8 Web Locks が" + name + "ときは今までどおり使える",
+    async ({ page, context }) => {
+      await context.addInitScript(init);
+      await setup(context);
+      await open(page);
+      const second = await context.newPage();
+      await open(second);
+      await fill(second);
+      await send(second);
+      await expectReceipt(second);
+    },
+  );
+test("T10 送信中に別のタブを開いても受付番号が出て残る", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  let respond = () => {};
+  const held = new Promise<void>((resolve) => {
+    respond = resolve;
+  });
+  await routeApi(page, "/reports", async (route) => {
+    await held;
+    await route.fulfill({ status: 201, json: success, headers: corsHeaders });
+  });
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expect.poll(async () => (await draft(page)).sending).toBe(true);
+  const during = await stored(page);
+  const second = await context.newPage();
+  await second.goto("/report/");
+  await expectOtherTab(second);
+  expect(await stored(second)).toBe(during);
+  respond();
+  await expectReceipt(page);
+  expect(await stored(page)).toBeNull();
+  // Nothing is left to protect, so the other tab can start its own report.
+  await second.locator("#reopen").click();
+  await typeSummary(second, "second tab");
+  const other = await stored(second);
+  await expectReceipt(page);
+  await pick(page, "new-report").click();
+  await expectOtherTab(page);
+  expect(await stored(page)).toBe(other);
+});
+test("T10 成功のあとの新しい報告は別のタブの下書きを消さない", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expectReceipt(page);
+  await page.evaluate(
+    `for (const type of ["pagehide", "pageshow"]) window.dispatchEvent(new PageTransitionEvent(type, { persisted: true }))`,
+  );
+  await expectReceipt(page);
+  const second = await context.newPage();
+  await open(second);
+  await typeSummary(second, "second tab");
+  await second.close();
+  await pick(page, "new-report").click();
+  await expect(pick(page, "answer")).toHaveValue("second tab");
+});
+test("T10 成功のあと下書きを消せなくても新しい報告は別の送信ID", async ({
+  page,
+  context,
+}) => {
+  await context.addInitScript(
+    "Storage.prototype.removeItem = () => { throw new Error('disabled'); };",
+  );
+  await setup(context);
+  await open(page);
+  await fill(page);
+  const before = (await draft(page)).submissionId;
+  await send(page);
+  await expectReceipt(page);
+  await pick(page, "new-report").click();
+  await expect(pick(page, "choice-mac")).toBeVisible();
+  const next = await draft(page);
+  expect(next.submissionId).not.toBe(before);
+  expect(next.answers).toEqual({});
+  expect(next.state).toBe("unsent");
+});
