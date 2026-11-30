@@ -284,7 +284,10 @@ test("T8 キーボードだけで確認と送信", async ({ page, context }) => 
   await open(page);
   await expect(pick(page, "choice-mac")).toBeFocused();
   await page.keyboard.press("Enter");
-  for (const value of ["macOS", "Example", "Observed", "Steps"]) {
+  // Enter in a single-line field moves on without the button.
+  await page.keyboard.insertText("macOS");
+  await page.keyboard.press("Enter");
+  for (const value of ["Example", "Observed", "Steps"]) {
     await page.keyboard.insertText(value);
     await page.keyboard.press("Tab");
     await page.keyboard.press("Enter");
@@ -652,7 +655,12 @@ test("T10 Turnstile 期限切れ・エラーで更新", async ({ page, context }
   await page.evaluate("verification.options['error-callback']()");
   await expect(failed).toBeVisible();
   await page.getByRole("button", { name: "Mock verification" }).click();
+  await expect(failed).toHaveCount(0);
   await expect(pick(page, "submit")).toBeEnabled();
+  // The retry that was waiting must not discard the successful answer.
+  await page.waitForTimeout(5500);
+  await expect(pick(page, "submit")).toBeEnabled();
+  expect(await page.evaluate<number>("verification.resets")).toBe(2);
 });
 test("T8 OSのバージョンは環境のすぐあとに聞く", async ({ page, context }) => {
   await setup(context);

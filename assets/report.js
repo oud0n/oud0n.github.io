@@ -675,6 +675,10 @@
         action: "report",
         callback: (value) => {
           if (container.isConnected) {
+            // A retry still waiting would discard this answer.
+            clearTimeout(turnstileRetry);
+            turnstileRetry = undefined;
+            document.getElementById("turnstile-status").textContent = "";
             token = value;
             updateSubmit();
           }
