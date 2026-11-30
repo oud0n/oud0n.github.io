@@ -240,10 +240,29 @@ test("T8 保存不可でも入力可能", async ({ page, context }) => {
   );
   await setup(context);
   await open(page);
-  await expect(
-    page.getByText("この環境では下書きを保存できません。"),
-  ).toHaveCount(1);
+  const notice = page.getByText("この環境では下書きを保存できません。");
+  await expect(notice).toHaveCount(1);
+  await pick(page, "choice-mac").click();
+  await expect(notice).toHaveCount(0);
+  await fill(page, "Example", true);
+  await expect(notice).toHaveCount(0);
+});
+test("T8 下書きを消せないときは残る可能性を伝える", async ({
+  page,
+  context,
+}) => {
+  await context.addInitScript(
+    "Storage.prototype.removeItem = () => { throw new Error('disabled'); };",
+  );
+  await setup(context);
+  await open(page);
   await fill(page);
+  await send(page);
+  await expectReceipt(page);
+  await expect(
+    page.getByText("下書きを消せませんでした", { exact: false }),
+  ).toBeVisible();
+  await expect(page.getByText("下書きを保存できません")).toHaveCount(0);
 });
 test("T8 壊れた下書きを破棄", async ({ page, context }) => {
   await context.addInitScript(`localStorage.setItem("${storage}", "{broken")`);
@@ -352,6 +371,46 @@ test("T9 同意とTurnstile両方が必要", async ({ page, context }) => {
   await pick(page, "consent").check();
   await expect(pick(page, "submit")).toBeEnabled();
   expect(await page.evaluate("verification.options.action")).toBe("report");
+});
+test("T9 入力したマークアップは実行されない", async ({ page, context }) => {
+  const literal = '<img src=x onerror="window.ran=1">';
+  await setup(context);
+  await routeApi(page, "/preview", (route) =>
+    route.fulfill({
+      json: { ...formatted, title: literal, body: literal },
+      headers: corsHeaders,
+    }),
+  );
+  const unexpected: string[] = [];
+  page.on("request", (r) => {
+    if (r.url().endsWith("/report/x")) unexpected.push(r.url());
+  });
+  await open(page);
+  await fill(page, literal);
+  await expect(pick(page, "preview-title")).toHaveText(literal);
+  await expect(pick(page, "preview-body")).toHaveText(literal);
+  await pick(page, "back").click();
+  await expect(page.locator(".report-answer").nth(1)).toContainText(literal);
+  await page.waitForTimeout(300);
+  expect(unexpected).toEqual([]);
+  expect(await page.evaluate("window.ran")).toBeUndefined();
+  await expect(page.locator("#report-root img")).toHaveCount(0);
+});
+test("T9 確認と成功の画面は見出しへフォーカスする", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  await fill(page);
+  await expect(
+    page.getByRole("heading", { name: "送信内容の確認" }),
+  ).toBeFocused();
+  await send(page);
+  await expect(page.getByRole("heading", { name: /#1/ })).toBeFocused();
+  await expect(page.getByRole("status").filter({ hasText: "#1" })).toHaveCount(
+    1,
+  );
 });
 test("T9 文字列としてマークアップを表示", async ({ page, context }) => {
   const literal = "<img onerror> & <details>text</details>";
@@ -523,9 +582,12 @@ for (const [name, status, body, expected] of [
       await send(page);
       await expect(page.getByText(expected, { exact: false })).toBeVisible();
       expect((await draft(page)).submissionId).toBe(before.submissionId);
-      expect(
-        await page.evaluate<number>("verification.resets"),
-      ).toBeGreaterThan(0);
+      expect((await draft(page)).answers).toEqual(before.answers);
+      if (status !== 400) await expect(pick(page, "submit")).toBeDisabled();
+      if (status !== 400 && status !== 409)
+        expect(
+          await page.evaluate<number>("verification.resets"),
+        ).toBeGreaterThan(0);
       if (status === 400) await pick(page, "return-preview").click();
       await page.unroute(api + "/reports");
       await send(page);
@@ -666,6 +728,34 @@ test("T10 新しい報告として送ると新ID", async ({ page, context }) => 
   expect((await draft(page)).submissionId).not.toBe(before.submissionId);
   expect((await draft(page)).answers).toEqual(before.answers);
 });
+test("T10 実Worker 新しい報告として送ると別のIssueができる", async ({
+  page,
+  context,
+  request,
+}) => {
+  await control(request, "reset");
+  await control(request, "fail-after-create");
+  await setup(context, true);
+  await open(page);
+  await fill(page);
+  const before = await draft(page);
+  await send(page);
+  await expectLocked(page);
+  await pick(page, "new-report").click();
+  const after = await draft(page);
+  expect(after.submissionId).not.toBe(before.submissionId);
+  await pick(page, "return-preview").click();
+  await expect(pick(page, "preview-body")).toContainText(after.submissionId);
+  await control(request, "advance", { ms: 61000 });
+  await send(page);
+  await expect(page.getByRole("heading", { name: /#2/ })).toBeVisible();
+  const issues = (await (await request.get(api + "/__e2e/issues")).json()) as {
+    body: string;
+  }[];
+  expect(issues).toHaveLength(2);
+  expect(issues[0].body).toContain(before.submissionId);
+  expect(issues[1].body).toContain(after.submissionId);
+});
 test("T10 in_progress表示", async ({ page, context }) => {
   await setup(context);
   await mockReport(page, 409, { outcome: "in_progress" });
@@ -673,7 +763,10 @@ test("T10 in_progress表示", async ({ page, context }) => {
   await fill(page);
   await send(page);
   await expectLocked(page);
-  await expect(page.getByText("1分", { exact: false })).toBeVisible();
+  const text = await page.getByRole("alert").first().textContent();
+  expect(text?.match(/1分/g)).toHaveLength(1);
+  expect(text).toContain("処理中です。1分後にもう一度送ってください。");
+  expect(text).toContain("ごくまれに2件");
 });
 test("T10 unknown_exhausted表示・再読込保持", async ({ page, context }) => {
   await setup(context);
@@ -718,8 +811,11 @@ test("T10 30日超過で新しいID・注意表示", async ({ page, context }) =
   await send(page);
   await expect(page.getByText("30日", { exact: false })).toBeVisible();
   expect((await draft(page)).submissionId).not.toBe(before.submissionId);
+  await page.reload();
+  await expect(page.getByText("30日", { exact: false })).toBeVisible();
   await send(page);
   await expectReceipt(page);
+  await expect(page.getByText("30日", { exact: false })).toHaveCount(0);
 });
 for (const state of ["not_created", "unknown", "unknown_exhausted"]) {
   test("T10 " + state + " 本文コピー完全一致", async ({ page, context }) => {
@@ -871,6 +967,29 @@ test("T8 必須空白とUnicodeコードポイント上限", async ({ page, cont
   await pick(page, "next").click();
   expect((await draft(page)).answers.summary).toBe("😀".repeat(80));
 });
+test("T10 Turnstileの読み込み失敗は間隔をあけて自動でやり直す", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  let loads = 0;
+  await page.route("https://challenges.cloudflare.com/**", async (route) => {
+    if (++loads === 1) await route.abort();
+    else await route.fallback();
+  });
+  await open(page);
+  await fill(page);
+  await expect(
+    page.getByText("自動でやり直します", { exact: false }),
+  ).toBeVisible();
+  await page.waitForTimeout(1500);
+  expect(loads).toBe(1);
+  await expect(
+    page.getByRole("button", { name: "Mock verification" }),
+  ).toBeVisible({ timeout: 10000 });
+  expect(loads).toBe(2);
+  await verify(page);
+});
 test("T10 Turnstile読み込み不可の案内", async ({ page, context }) => {
   await setup(context);
   await page.route("https://challenges.cloudflare.com/**", (route) =>
@@ -896,4 +1015,5 @@ test("T10 429 unknownの再開案内は再読み込み後も保持", async ({
   await page.reload();
   await expectLocked(page);
   await expect(page.getByText("午前9時", { exact: false })).toBeVisible();
+  await expect(page.getByText("ごくまれに2件", { exact: false })).toBeVisible();
 });

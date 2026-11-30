@@ -112,8 +112,9 @@ export function createHandler(overrides: Partial<Dependencies> = {}) {
     if (hash !== report.hash) return failure(409, "preview_changed");
     const repo = repoFor(env, report.app.id);
     const ipKey = await ipHash(env.IP_HASH_SECRET, ip);
-    const ledger = deps.ledger(env);
-    const begin = await ledger.begin(
+    // A stub can stay broken after an exception, so take a new one per call.
+    const ledger = () => deps.ledger(env);
+    const begin = await ledger().begin(
       report.submissionId,
       hash,
       ipKey,
@@ -166,7 +167,7 @@ export function createHandler(overrides: Partial<Dependencies> = {}) {
           );
         }
         if (
-          !(await ledger.moveDay(
+          !(await ledger().moveDay(
             report.submissionId,
             begin.entry.updatedAt,
             deps.now(),
@@ -215,14 +216,14 @@ export function createHandler(overrides: Partial<Dependencies> = {}) {
   async function finalize(
     result: Result,
     finish: FinishResult,
-    ledger: LedgerPort,
+    ledger: () => LedgerPort,
     id: string,
     generation: number,
     ipKey: string,
   ): Promise<Result> {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        await ledger.finish(id, generation, ipKey, finish, deps.now());
+        await ledger().finish(id, generation, ipKey, finish, deps.now());
         return result;
       } catch {
         console.warn("ledger_finish", 503);

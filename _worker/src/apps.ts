@@ -8,6 +8,8 @@ interface QuestionBase {
   ja: string;
   en: string;
   required: boolean;
+  // Issue heading when it differs from the question text.
+  heading?: { ja: string; en: string };
 }
 export type Question = QuestionBase &
   (
@@ -52,8 +54,9 @@ export const apps: readonly App[] = [
       },
       {
         id: "what",
-        ja: "起きたこと",
-        en: "What happened",
+        ja: "起きたことを詳しく",
+        en: "Describe what happened",
+        heading: { ja: "起きたこと", en: "What happened" },
         required: true,
         type: "multiline",
         maxLength: 2000,

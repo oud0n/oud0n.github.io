@@ -17,6 +17,8 @@ const issues: {
 const now = () => Date.now() + offset;
 const fetcher: Fetch = async (url, init) => {
   const address = new URL(url);
+  // The runtime rejects options it does not support, as the real fetch would.
+  new Request(url, init);
   if (address.hostname === "challenges.cloudflare.com")
     return Response.json({
       success: true,

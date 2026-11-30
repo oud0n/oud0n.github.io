@@ -28,8 +28,9 @@
   let widget;
   let turnstileLoading;
   let turnstileRetry;
-  let storageWarning = false;
-  let ageWarning = false;
+  // undefined, "visible" until the next operation, then "done".
+  let saveNotice;
+  let clearNotice;
 
   // State transitions depend only on the previous draft state and the outcome.
   function restoreState(state, sending) {
@@ -117,6 +118,8 @@
       typeof value.sending !== "boolean" ||
       (value.dailyLimit !== undefined &&
         typeof value.dailyLimit !== "boolean") ||
+      (value.ageWarning !== undefined &&
+        typeof value.ageWarning !== "boolean") ||
       !Number.isFinite(value.startedAt) ||
       !Number.isFinite(value.idAt) ||
       typeof value.submissionId !== "string" ||
@@ -153,22 +156,26 @@
     try {
       localStorage.setItem(STORAGE, JSON.stringify(draft));
     } catch {
-      storageWarning = true;
+      saveNotice ??= "visible";
     }
   }
   function clearStorage() {
     try {
       localStorage.removeItem(STORAGE);
     } catch {
-      storageWarning = true;
+      clearNotice = "visible";
     }
+  }
+  function dismissNotices() {
+    if (saveNotice) saveNotice = "done";
+    if (clearNotice) clearNotice = "done";
   }
   function load() {
     let raw;
     try {
       raw = localStorage.getItem(STORAGE);
     } catch {
-      storageWarning = true;
+      saveNotice ??= "visible";
       return null;
     }
     if (!raw) return null;
@@ -215,12 +222,22 @@
     if (className) node.className = className;
     return node;
   }
+  // Screens without an input move focus here, so the change is announced.
+  function focusable(tag, content, className) {
+    const node = el(tag, content, className);
+    node.tabIndex = -1;
+    node.setAttribute("data-current", "");
+    return node;
+  }
   function button(label, action, parent, id, primary = false) {
     const node = el("button", label, primary ? "primary" : undefined);
     node.type = "button";
     if (id) node.id = id;
     node.disabled = busy;
-    node.addEventListener("click", action);
+    node.addEventListener("click", () => {
+      dismissNotices();
+      action();
+    });
     parent.append(node);
     return node;
   }
@@ -287,18 +304,19 @@
   function focusCurrent() {
     root.querySelector("[data-current]")?.focus();
   }
-  function setQuestion(index, isEditing = false) {
+  function setQuestion(index, isEditing = false, nextMessage) {
     questionIndex = index;
     editing = isEditing;
     screen = "chat";
     preview = undefined;
     consent = false;
     token = "";
-    message = undefined;
+    message = nextMessage;
     render();
     focusCurrent();
   }
   function answer(q, value) {
+    dismissNotices();
     if (!validAnswer(q, value)) {
       document.getElementById("answer-error").textContent = tr(
         "必須項目または文字数を確認してください。",
@@ -468,7 +486,7 @@
       clearTimeout(timer);
     }
   }
-  async function makePreview() {
+  async function makePreview(nextMessage) {
     if (busy) return;
     if (locked()) {
       preview = draft.sent;
@@ -481,7 +499,7 @@
     preview = undefined;
     consent = false;
     token = "";
-    message = undefined;
+    message = nextMessage;
     render();
     try {
       const result = await request("/preview", payload());
@@ -575,9 +593,15 @@
     } catch {
       if (!container.isConnected) return;
       document.getElementById("turnstile-status").textContent = tr(
-        "判定を読み込めません。開き直して再試行してください。",
-        "Verification could not load. Reopen the page and retry.",
+        "判定を読み込めません。自動でやり直します。",
+        "Verification could not load. Retrying automatically.",
       );
+      turnstileRetry ??= setTimeout(() => {
+        turnstileRetry = undefined;
+        if (!container.isConnected) return;
+        document.getElementById("turnstile-status").textContent = "";
+        void mountWidget(container);
+      }, TURNSTILE_RETRY_MS);
     }
   }
   function copyText() {
@@ -630,7 +654,6 @@
     message = undefined;
     consent = false;
     token = "";
-    ageWarning = false;
     setQuestion(0, keepAnswers);
   }
   function rotateExpiredId() {
@@ -638,8 +661,8 @@
     draft = {
       ...fresh(draft.appId, { ...draft.answers }),
       startedAt: draft.startedAt,
+      ageWarning: true,
     };
-    ageWarning = true;
     save();
     return true;
   }
@@ -718,10 +741,7 @@
         result.status === 409 &&
         outcome === "not_created"
       ) {
-        resetWidget();
-        await makePreview();
-        message = { status: result.status, ...response };
-        render();
+        await makePreview(message);
         return;
       }
       if (
@@ -729,20 +749,18 @@
         result.status === 400 &&
         questions().some((q) => q.id === response.field)
       ) {
-        resetWidget();
         setQuestion(
           questions().findIndex((q) => q.id === response.field),
           true,
+          message,
         );
-        message = { status: result.status, ...response };
-        render();
-        focusCurrent();
         return;
       }
       consent = false;
       resetWidget();
     }
     render();
+    focusCurrent();
   }
   function resultNotice(panel) {
     if (!message && !locked()) return;
@@ -757,11 +775,6 @@
         "届いたか確認できませんでした。",
         "Could not confirm whether your report arrived.",
       );
-      if (message?.outcome === "in_progress")
-        text += tr(
-          " 処理中です。1分後にもう一度送ってください。",
-          " Processing. Please try again in one minute.",
-        );
       text +=
         draft.dailyLimit ||
         (message?.status === 429 && message.reason === "daily_limit")
@@ -769,10 +782,19 @@
               " 本日の受付は終了しました（日本時間の午前9時に再開）。その後に同じ内容でもう一度送ってください。",
               " Today's intake is closed (reopens at 9:00 JST). Then resend the same report.",
             )
-          : tr(
-              " 処理中の可能性があります。1分待って同じ内容でもう一度送ってください。ごくまれに2件になることがあります。",
-              " It may still be processing. Wait one minute and resend the same report. Rarely, this may create two issues.",
-            );
+          : message?.outcome === "in_progress"
+            ? tr(
+                " 処理中です。1分後にもう一度送ってください。",
+                " Processing. Please try again in one minute.",
+              )
+            : tr(
+                " 1分待って同じ内容でもう一度送ってください。",
+                " Wait one minute and resend the same report.",
+              );
+      text += tr(
+        " ごくまれに2件になることがあります。",
+        " Rarely, this may create two issues.",
+      );
     } else if (message?.status === 400)
       text = tr(
         "入力を確認して直してください。",
@@ -851,7 +873,7 @@
   }
   function previewPanel() {
     const panel = el("section");
-    panel.append(el("h2", tr("送信内容の確認", "Review your report")));
+    panel.append(focusable("h2", tr("送信内容の確認", "Review your report")));
     panel.append(notice());
     resultNotice(panel);
     if (!preview) {
@@ -957,7 +979,18 @@
       );
       return;
     }
-    if (storageWarning)
+    if (clearNotice === "visible")
+      root.append(
+        el(
+          "p",
+          tr(
+            "下書きを消せませんでした。この端末に残っている可能性があります。",
+            "The draft could not be cleared and may remain on this device.",
+          ),
+          "notice",
+        ),
+      );
+    if (saveNotice === "visible")
       root.append(
         el(
           "p",
@@ -968,7 +1001,7 @@
           "notice",
         ),
       );
-    if (ageWarning)
+    if (draft?.ageWarning)
       root.append(
         el(
           "p",
@@ -980,8 +1013,10 @@
         ),
       );
     if (screen === "success") {
-      root.append(
-        el(
+      const status = el("div");
+      status.setAttribute("role", "status");
+      status.append(
+        focusable(
           "h2",
           tr("受け付けました", "Report received") +
             " #" +
@@ -989,6 +1024,7 @@
           "report-success",
         ),
       );
+      root.append(status);
       if (receipt.contentChanged)
         root.append(
           el(
@@ -1030,7 +1066,7 @@
     if (screen === "preview") previewPanel();
     if (screen === "preview-error") {
       root.append(
-        el(
+        focusable(
           "p",
           tr("確認画面を作れませんでした。", "Could not prepare preview."),
           "report-error",

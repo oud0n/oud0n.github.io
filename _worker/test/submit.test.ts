@@ -1,8 +1,11 @@
 import { expect, test, vi } from "vitest";
 import { runInDurableObject } from "cloudflare:test";
+import { withDeadline } from "../src/external";
 import { DAY_MS, MINUTE_MS } from "../src/config";
 import type { Deadline } from "../src/external";
-import { marker } from "../src/format";
+import { apps } from "../src/apps";
+import { formatReport, marker } from "../src/format";
+import { validateReport } from "../src/validation";
 import type { LedgerPort } from "../src/ledger";
 import { assertResult, issue, makeFixture, standardAnswers } from "./fixture";
 
@@ -256,6 +259,120 @@ test("T5 一覧全体10秒タイムアウト 503 unknown", async () => {
   f.advance(MINUTE_MS);
   await assertResult(await f.send(p), 503, "unknown");
 });
+test("T5 一覧の複数ページの合計時間を実物の時間制限で打ち切る", async () => {
+  const f = makeFixture({
+    // Same deadline code, with the ten-second budgets scaled down.
+    deadline: (ms, operation) =>
+      withDeadline(ms === 10000 ? 200 : ms, operation),
+  });
+  const p = await unknown(f);
+  f.advance(MINUTE_MS);
+  let pages = 0;
+  f.mock.list = async () => {
+    pages++;
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    return Response.json([], {
+      headers: {
+        Link: `<https://api.github.com/repos/oud0n/report-intake-test/issues?page=${pages + 1}>; rel="next"`,
+      },
+    });
+  };
+  await assertResult(await f.send(p), 503, "unknown");
+  expect(pages).toBeGreaterThan(1);
+  expect(pages).toBeLessThan(10);
+  expect(await reportState(f, p.submissionId)).toBe("unknown");
+});
+test("T5 withDeadline 成功・時間切れ・中断の通知", async () => {
+  expect(await withDeadline(1000, async () => "done")).toBe("done");
+  let aborted = false;
+  await expect(
+    withDeadline(20, (signal) => {
+      signal.addEventListener("abort", () => {
+        aborted = true;
+      });
+      return new Promise<never>(() => undefined);
+    }),
+  ).rejects.toThrow("timeout");
+  expect(aborted).toBe(true);
+  await expect(
+    withDeadline(1000, async () => {
+      throw new Error("operation failed");
+    }),
+  ).rejects.toThrow("operation failed");
+});
+test("T5 GitHubのリダイレクトは成功にしない", async () => {
+  const redirect = (status: number) =>
+    new Response(null, {
+      status,
+      headers: { Location: "https://api.github.com/elsewhere" },
+    });
+  const create = makeFixture();
+  create.mock.create = () => redirect(307);
+  await assertResult(
+    await create.send(await create.payload()),
+    502,
+    "not_created",
+  );
+  const token = makeFixture();
+  token.mock.token = () => redirect(302);
+  await assertResult(
+    await token.send(await token.payload()),
+    503,
+    "not_created",
+  );
+  const list = makeFixture();
+  const p = await unknown(list);
+  list.advance(MINUTE_MS);
+  list.mock.list = () => redirect(301);
+  await assertResult(await list.send(p), 503, "unknown");
+});
+test("T5 照合で見つけたら残りのページを取らない", async () => {
+  const f = makeFixture();
+  const p = await unknown(f);
+  f.advance(MINUTE_MS);
+  let pages = 0;
+  f.mock.list = () => {
+    pages++;
+    return Response.json([{ ...issue(), body: f.created[0].body }], {
+      headers: {
+        Link: '<https://api.github.com/repos/oud0n/report-intake-test/issues?page=2>; rel="next"',
+      },
+    });
+  };
+  await assertResult(await f.send(p), 200, "existing");
+  expect(pages).toBe(1);
+});
+test("T5 末尾への追記・CRLFでも照合する", async () => {
+  const f = makeFixture();
+  const p = await unknown(f);
+  f.advance(MINUTE_MS);
+  f.mock.list = () =>
+    Response.json([
+      {
+        ...issue(),
+        body: (f.created[0].body + "\n\nNote added later").replace(
+          /\n/g,
+          "\r\n",
+        ),
+      },
+    ]);
+  await assertResult(await f.send(p), 200, "existing");
+});
+test("T5 答えの中の同じ文字列には一致させない", async () => {
+  const f = makeFixture();
+  const p = await unknown(f);
+  f.advance(MINUTE_MS);
+  const other = await f.payload({
+    answers: {
+      ...standardAnswers,
+      what: "```\n" + marker(p.submissionId) + "\n`````",
+    },
+  });
+  const body = formatReport(validateReport(other, apps)).body;
+  expect(body).toContain(marker(p.submissionId));
+  f.mock.list = () => Response.json([{ ...issue(), body }]);
+  await assertResult(await f.send(p), 201, "created");
+});
 test("T5 一覧失敗は503 unknown・台帳は結果不明", async () => {
   const f = makeFixture();
   const p = await unknown(f);
@@ -314,6 +431,26 @@ function failedFinish(failures: number): (ledger: LedgerPort) => LedgerPort {
     },
   });
 }
+test("T5 finishの再試行は台帳の接続を取り直す", async () => {
+  let connections = 0;
+  const f = makeFixture({
+    ledger: (ledger) => {
+      const connection = ++connections;
+      return {
+        begin: (...args) => ledger.begin(...args),
+        moveDay: (...args) => ledger.moveDay(...args),
+        // Connection 1 serves begin; connection 2 is broken for good.
+        finish: async (...args) => {
+          if (connection <= 2) throw new Error("mock broken connection");
+          return ledger.finish(...args);
+        },
+      };
+    },
+  });
+  const p = await f.payload();
+  await assertResult(await f.send(p), 201, "created");
+  expect(await reportState(f, p.submissionId)).toBe("created");
+});
 test("T5 finish 1回失敗後再試行で成功", async () => {
   const f = makeFixture({ ledger: failedFinish(1) });
   await assertResult(await f.send(await f.payload()), 201, "created");
@@ -329,7 +466,12 @@ test("T5 finish 2回失敗・明確な失敗でも503 unknown、60秒後照合",
 });
 test("T5 finish 2回失敗・作成結果不明なら504 unknown", async () => {
   const f = makeFixture({ ledger: failedFinish(2) });
-  const p = await unknown(f);
+  const p = await f.payload();
+  f.mock.create = () => new Response(null, { status: 500 });
+  const result = await assertResult(await f.send(p), 504, "unknown");
+  expect(result.reason).toBe("ledger_finish");
+  expect(await reportState(f, p.submissionId)).toBe("processing");
+  f.mock.create = () => Response.json(issue(2), { status: 201 });
   f.advance(MINUTE_MS);
   await assertResult(await f.send(p), 201, "created");
 });
@@ -342,6 +484,33 @@ test("T5 finish 2回失敗でも作成成功応答・後日照合で既存に確
   await assertResult(await f.send(p), 200, "existing");
   await assertResult(await f.send(p), 200, "existing");
   expect(f.created).toHaveLength(1);
+});
+async function stored<T>(f: ReturnType<typeof makeFixture>, key: string) {
+  return runInDurableObject(f.stub, (_instance, state) =>
+    state.storage.get<T>(key),
+  );
+}
+async function reportState(f: ReturnType<typeof makeFixture>, id: string) {
+  return (await stored<{ state: string }>(f, "report:" + id))?.state;
+}
+const dayCount = (f: ReturnType<typeof makeFixture>, now: number) =>
+  stored<number>(f, "day:" + new Date(now).toISOString().slice(0, 10));
+test("T5 日付を2回またぐ再送で枠がそのつど今日へ移り元の日が減る", async () => {
+  const f = makeFixture();
+  const first = f.now();
+  await assertResult(await f.send(await f.payload(), f.ip(9)), 201, "created");
+  const p = await unknown(f);
+  expect(await dayCount(f, first)).toBe(2);
+  f.advance(DAY_MS);
+  f.mock.create = () => new Response(null, { status: 500 });
+  await assertResult(await f.send(p), 504, "unknown");
+  expect(await dayCount(f, first)).toBe(1);
+  expect(await dayCount(f, first + DAY_MS)).toBe(1);
+  f.advance(DAY_MS);
+  f.mock.create = () => Response.json(issue(3), { status: 201 });
+  await assertResult(await f.send(p), 201, "created");
+  expect(await dayCount(f, first + DAY_MS)).toBeUndefined();
+  expect(await dayCount(f, first + 2 * DAY_MS)).toBe(1);
 });
 test("T5 日付をまたぐ再送は枠を移す", async () => {
   const f = makeFixture();

@@ -1,6 +1,7 @@
 # intake-worker 検証仕様
 対象: SPEC.md（更新 2026-11-29）
 実行: `cd _worker && npm test`、`npx tsc --noEmit`、`npx wrangler deploy --dry-run --env staging`・`--env production`（S3 で用意）、`npm run e2e`（S4、`e2e/`・`playwright.config.ts`）
+版: Vitest は 4.1 系に固定（`@cloudflare/vitest-pool-workers` 0.23.0 が対応する範囲。このパッケージは `@cloudflare/vitest-plugin` に改名済みで、移行は別に判断する）。模擬の fetcher は受け取った設定で必ず `new Request` を作り、実行環境が受け付けない設定を見逃さない。
 環境: Vitest＋`@cloudflare/vitest-pool-workers`（GitHub・Turnstile は模擬、時計は差し替え）、`wrangler dev`、試験の環境（S7）、本番（S8）
 
 ## ケース

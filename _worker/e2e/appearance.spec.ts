@@ -170,11 +170,39 @@ for (const scheme of modes)
           }
         }
         await screenshot("chat");
+        async function checkStates() {
+          const found = await page.evaluate<
+            { name: string; fg: string; bg: string; min: number }[]
+          >(`(() => {
+            const background = (node) => {
+              for (let n = node; n; n = n.parentElement) {
+                const c = getComputedStyle(n).backgroundColor;
+                if (!/rgba\\(.*, 0\\)/.test(c)) return c;
+              }
+            };
+            const out = [];
+            for (const selector of [".report-question", ".report-answer p", ".report-answer button", "button.primary:enabled", ".report-error", ".report-preview", ".report-checkbox", ".report-reference"])
+              for (const node of document.querySelectorAll(selector))
+                out.push({ name: selector, fg: getComputedStyle(node).color, bg: background(node), min: 4.5 });
+            for (const selector of [".report-input", ".report-answer", ".report-preview"])
+              for (const node of document.querySelectorAll(selector))
+                for (const outside of [background(node), background(node.parentElement)])
+                  out.push({ name: selector + " border", fg: getComputedStyle(node).borderTopColor, bg: outside, min: 3 });
+            return out;
+          })()`);
+          expect(found.length).toBeGreaterThan(0);
+          for (const pair of found)
+            expect(
+              contrast(pair.fg, pair.bg),
+              pair.name,
+            ).toBeGreaterThanOrEqual(pair.min);
+        }
         await page.locator("#choice-mac").click();
         for (const v of ["Example", "Observed", "Steps"]) {
           await page.locator("#answer").fill(v);
           const input = await page.locator("#answer").boundingBox();
           expect(input?.height).toBeGreaterThanOrEqual(44);
+          await checkStates();
           await page.locator("#next").click();
         }
         await page.locator("#skip").click();
@@ -198,6 +226,26 @@ for (const scheme of modes)
           ),
         ).toBe(true);
         await screenshot("preview");
+        await checkStates();
+        const corsHeaders = {
+          "Access-Control-Allow-Origin": "http://127.0.0.1:8765",
+        };
+        await page.route("http://127.0.0.1:8787/reports", async (route) => {
+          if (route.request().method() === "OPTIONS") await route.fallback();
+          else
+            await route.fulfill({
+              status: 504,
+              json: { outcome: "unknown", reason: "github_create" },
+              headers: corsHeaders,
+            });
+        });
+        await page.locator("#submit").click();
+        await expect(page.locator("#new-report")).toBeVisible();
+        await checkStates();
+        await screenshot("unknown");
+        await page.unroute("http://127.0.0.1:8787/reports");
+        await page.locator("#consent").check();
+        await page.getByRole("button", { name: "Mock verification" }).click();
         await page.locator("#submit").click();
         await expect(page.locator(".report-success")).toBeVisible();
         await screenshot("success");

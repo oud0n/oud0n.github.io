@@ -11,6 +11,18 @@ const bodyControls = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu;
 export function marker(submissionId: string): string {
   return `受付窓口から送信 / Sent via the report form（照合用 / ref: ${submissionId}）`;
 }
+// Answers are always fenced, so only a line outside a code block is ours.
+export function hasMarker(body: string, submissionId: string): boolean {
+  let fence = "";
+  for (const line of body.replace(/\r\n?/g, "\n").split("\n")) {
+    const run = /^`{3,}/.exec(line)?.[0] ?? "";
+    if (fence) {
+      if (run.length >= fence.length && line.trimEnd() === run) fence = "";
+    } else if (run) fence = run;
+    else if (line.trim() === marker(submissionId)) return true;
+  }
+  return false;
+}
 function visibleBody(value: string): string {
   return value
     .replace(/\r\n?/g, "\n")
@@ -43,9 +55,10 @@ export function formatReport(report: Report): Formatted {
       question.type === "choice"
         ? question.choices.find((option) => option.value === answer)
         : undefined;
+    const heading = question.heading ?? question;
     const display = choice ? bilingual(choice.ja, choice.en) : answer;
     return [
-      `### ${bilingual(question.ja, question.en)}\n\n${codeBlock(display)}`,
+      `### ${bilingual(heading.ja, heading.en)}\n\n${codeBlock(display)}`,
     ];
   });
   body.push(marker(report.submissionId));

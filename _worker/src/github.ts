@@ -5,7 +5,7 @@ import {
   type Fetch,
   ServiceFailure,
 } from "./external";
-import { marker, type Formatted } from "./format";
+import { hasMarker, type Formatted } from "./format";
 import type { Issue } from "./responses";
 import { isRecord } from "./validation";
 
@@ -92,7 +92,7 @@ export class GithubClient {
             method: "POST",
             headers: headers(jwt),
             signal,
-            redirect: "error",
+            redirect: "manual",
             body: JSON.stringify({
               repositories: [repo.split("/")[1]],
               permissions: { issues: "write" },
@@ -139,7 +139,7 @@ export class GithubClient {
       ...init,
       headers: headers(token),
       signal,
-      redirect: "error",
+      redirect: "manual",
     });
     let data: unknown;
     if (response.ok) data = await response.json();
@@ -204,7 +204,7 @@ export class GithubClient {
         const needsRefresh = await this.deadline(
           remainingMs,
           async (signal) => {
-            while (next && pages < 10) {
+            while (next && !found && pages < 10) {
               const result = await this.call(
                 next,
                 token,
@@ -219,7 +219,7 @@ export class GithubClient {
                   isRecord(item) &&
                   !("pull_request" in item) &&
                   typeof item.body === "string" &&
-                  item.body.trimEnd().endsWith("\n\n" + marker(id))
+                  hasMarker(item.body, id)
                 ) {
                   found = issueFrom(item);
                   if (!found) throw new Error("list_issue_shape");
@@ -229,7 +229,7 @@ export class GithubClient {
               next = nextPage(result.response.headers.get("Link"), url);
               if (signal.aborted) throw new Error("list_timeout");
             }
-            if (next) throw new Error("list_limit");
+            if (next && !found) throw new Error("list_limit");
             return false;
           },
         );

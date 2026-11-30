@@ -330,3 +330,29 @@ test("T6 previewのIP記録も1時間後に削除", async () => {
     expect(await state.storage.getAlarm()).toBeNull();
   });
 });
+
+test("T6 実際のalarmの発火でIPの記録が消える", async () => {
+  const f = makeFixture();
+  f.setTime(Date.now() - HOUR_MS + 1500);
+  await assertResult(await f.send(await f.payload()), 201, "created");
+  const key = "ip:" + (await ipHash(f.settings.IP_HASH_SECRET, f.ip()));
+  const read = () =>
+    runInDurableObject(f.stub, (_instance, state) => state.storage.get(key));
+  expect(await read()).toBeDefined();
+  await expect.poll(read, { timeout: 8000 }).toBeUndefined();
+}, 12000);
+test("T6 実際のalarmの発火で送信IDと日付の件数が消える", async () => {
+  const f = makeFixture();
+  f.setTime(Date.now() - REPORT_RETENTION_MS + 1500);
+  await assertResult(await f.send(await f.payload()), 201, "created");
+  await expect
+    .poll(
+      () =>
+        runInDurableObject(
+          f.stub,
+          async (_instance, state) => (await state.storage.list()).size,
+        ),
+      { timeout: 8000 },
+    )
+    .toBe(0);
+}, 12000);

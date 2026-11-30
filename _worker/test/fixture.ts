@@ -98,7 +98,6 @@ export function makeFixture(
   const stub = settings.LEDGER.getByName(`test-${number}`);
   const ip = (index = 1) =>
     `2001:db8:${number.toString(16)}::${index.toString(16)}`;
-  const ledger = options.ledger ? options.ledger(stub) : stub;
   const calls: { url: URL; init: RequestInit }[] = [];
   const created: { title: string; body: string; labels: string[] }[] = [];
   const mock: {
@@ -126,6 +125,8 @@ export function makeFixture(
   };
   const fetcher: Fetch = async (url, init) => {
     const parsed = new URL(url);
+    // The runtime rejects options it does not support, as the real fetch would.
+    new Request(url, init);
     calls.push({ url: parsed, init });
     if (parsed.hostname === "challenges.cloudflare.com")
       return mock.turnstile();
@@ -140,7 +141,10 @@ export function makeFixture(
     apps: applications,
     fetcher,
     now: () => now,
-    ledger: () => ledger,
+    ledger: () => {
+      const fresh = settings.LEDGER.getByName(`test-${number}`);
+      return options.ledger ? options.ledger(fresh) : fresh;
+    },
     ...(options.deadline ? { deadline: options.deadline } : {}),
   });
   async function payload(overrides: Partial<Payload> = {}): Promise<Payload> {

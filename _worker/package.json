@@ -7,7 +7,8 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint . && node --check ../assets/report.js",
     "format:check": "prettier --check . ../assets/report.js",
-    "dry-run": "wrangler deploy --dry-run --env staging && wrangler deploy --dry-run --env production",
+    "staging:assets": "node scripts/build-staging-assets.mjs",
+    "dry-run": "npm run staging:assets && wrangler deploy --dry-run --env staging && wrangler deploy --dry-run --env production",
     "e2e": "playwright test"
   },
   "devDependencies": {
