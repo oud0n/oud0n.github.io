@@ -636,31 +636,38 @@ for (const type of ["通信断", "CORSなし基盤1027", "画面45秒タイム�
 }
 test("T10 Turnstile 期限切れ・エラーで更新", async ({ page, context }) => {
   await setup(context);
+  await page.clock.install();
   await open(page);
   await fill(page);
   await verify(page);
+  const resets = () => page.evaluate<number>("verification.resets");
+  const fail = () => page.evaluate("verification.options['error-callback']()");
+  const failed = page.getByText("判定に失敗しました。やり直します。");
   await page.evaluate("verification.options['expired-callback']()");
   await expect(pick(page, "submit")).toBeDisabled();
-  for (let i = 0; i < 3; i++)
-    await page.evaluate("verification.options['error-callback']()");
-  expect(await page.evaluate<number>("verification.resets")).toBe(1);
-  const failed = page.getByText("判定に失敗しました。やり直します。");
+  expect(await resets()).toBe(1);
+  // Failures while waiting do not push the retry back.
+  await page.clock.pauseAt(Date.now() + 60_000);
+  await fail();
   await expect(failed).toBeVisible();
-  await expect
-    .poll(() => page.evaluate<number>("verification.resets"), {
-      timeout: 10000,
-    })
-    .toBe(2);
+  await page.clock.runFor(3000);
+  await fail();
+  await page.clock.runFor(1999);
+  expect(await resets()).toBe(1);
+  await expect(failed).toBeVisible();
+  await page.clock.runFor(1);
+  expect(await resets()).toBe(2);
   await expect(failed).toHaveCount(0);
-  await page.evaluate("verification.options['error-callback']()");
+  await fail();
   await expect(failed).toBeVisible();
+  await page.clock.runFor(2000);
   await page.getByRole("button", { name: "Mock verification" }).click();
   await expect(failed).toHaveCount(0);
   await expect(pick(page, "submit")).toBeEnabled();
   // The retry that was waiting must not discard the successful answer.
-  await page.waitForTimeout(5500);
+  await page.clock.runFor(10000);
   await expect(pick(page, "submit")).toBeEnabled();
-  expect(await page.evaluate<number>("verification.resets")).toBe(2);
+  expect(await resets()).toBe(2);
 });
 test("T8 OSのバージョンは環境のすぐあとに聞く", async ({ page, context }) => {
   await setup(context);
@@ -1155,6 +1162,14 @@ test("T8 入力欄の字数を出し上限を超えると減らす字数を出�
   const answer = pick(page, "answer");
   await expect(count).toHaveText("いま 0字／80字まで");
   await expect(answer).toHaveAttribute("aria-describedby", "answer-count");
+  expect(
+    await count.evaluate((node) =>
+      node.closest("[aria-live], [role=log], [role=alert], [role=status]"),
+    ),
+  ).toBeNull();
+  // Text the form treats as empty counts as nothing.
+  await answer.fill("\u200b".repeat(100));
+  await expect(count).toHaveText("いま 0字／80字まで");
   // Counted like the limit: code points, without the surrounding spaces.
   await answer.fill(" " + "😀".repeat(80) + " ");
   await expect(count).toHaveText("いま 80字／80字まで");
@@ -1174,6 +1189,8 @@ test("T8 入力欄の字数を出し上限を超えると減らす字数を出�
   await expect(count).toHaveText("83 / 80 characters. Remove 3 to continue.");
   await answer.fill("macOS");
   await expect(count).toHaveText("5 / 80 characters");
+  await expect(count).not.toHaveClass(/report-error/);
+  await expect(answer).toHaveAttribute("aria-invalid", "false");
   await pick(page, "ja").click();
   await pick(page, "next").click();
   await answer.fill("Summary");
@@ -1186,6 +1203,10 @@ test("T8 入力欄の字数を出し上限を超えると減らす字数を出�
   );
   await pick(page, "next").click();
   await expect(pick(page, "answer-error")).not.toHaveText("");
+  await pick(page, "edit-summary").click();
+  await expect(count).toHaveText("いま 7字／80字まで");
+  await pick(page, "edit-platform").click();
+  await expect(count).toHaveCount(0);
 });
 test("T8 見えない文字だけの必須では進めない", async ({ page, context }) => {
   await setup(context);

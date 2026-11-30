@@ -118,7 +118,7 @@
     return text.replace(INVISIBLE, "").trim() ? text.trim() : "";
   }
   function answerLength(text) {
-    return [...text.trim()].length;
+    return [...cleanAnswer(text)].length;
   }
   function validAnswer(q, answer) {
     return (
