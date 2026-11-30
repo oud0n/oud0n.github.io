@@ -1058,6 +1058,11 @@ test("T9 注意の英語", async ({ page, context }) => {
   await notice.locator("summary").focus();
   await page.keyboard.press("Enter");
   await expect(more).toBeVisible();
+  await expect(notice.locator("a")).toHaveCount(2);
+  for (const item of await notice.locator("a").all())
+    await expect(item).toBeVisible();
+  await page.keyboard.press("Enter");
+  await expect(more).toBeHidden();
 });
 test("T9 previewの429は待ち時間を出す", async ({ page, context }) => {
   await setup(context);
