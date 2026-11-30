@@ -254,13 +254,17 @@ test("T8 保存不可でも入力可能", async ({ page, context }) => {
   await fill(page, "Example", true);
   await expect(notice).toHaveCount(0);
 });
+// A draft can be saved but neither removed nor emptied.
+const failRemove =
+  "Storage.prototype.removeItem = () => { throw new Error('disabled'); };";
+const keepStorage =
+  failRemove +
+  "const set = Storage.prototype.setItem; Storage.prototype.setItem = function (key, value) { if (!value) throw new Error('disabled'); set.call(this, key, value); };";
 test("T8 下書きを消せないときは残る可能性を伝える", async ({
   page,
   context,
 }) => {
-  await context.addInitScript(
-    "Storage.prototype.removeItem = () => { throw new Error('disabled'); };",
-  );
+  await context.addInitScript(keepStorage);
   await setup(context);
   await open(page);
   await fill(page);
@@ -1040,17 +1044,20 @@ test("T9 注意の英語", async ({ page, context }) => {
   await open(page);
   await pick(page, "en").click();
   const notice = page.locator(".report-notice");
+  await expect(notice.getByText("Before you send")).toBeVisible();
+  await expect(notice.locator("li")).toHaveCount(4);
   for (const text of [
-    "Before you send",
     "anyone can see it (GitHub)",
+    "names, email addresses, home addresses",
     "Your IP address is collected to prevent bots. It is not published.",
     "Clear draft",
   ])
-    await expect(notice.getByText(text, { exact: false })).toBeVisible();
-  await notice.locator("summary").click();
-  await expect(
-    notice.getByText("(Cloudflare)", { exact: false }),
-  ).toBeVisible();
+    await expect(notice.locator("li").filter({ hasText: text })).toBeVisible();
+  const more = notice.getByText("(Cloudflare)", { exact: false });
+  await expect(more).toBeHidden();
+  await notice.locator("summary").focus();
+  await page.keyboard.press("Enter");
+  await expect(more).toBeVisible();
 });
 test("T9 previewの429は待ち時間を出す", async ({ page, context }) => {
   await setup(context);
@@ -1080,6 +1087,10 @@ test("T8 入力途中の文字が再読み込みと言語の切り替えで残�
   await setup(context);
   await open(page);
   await pick(page, "choice-mac").click();
+  const long = "x".repeat(5000);
+  await pick(page, "answer").fill(long);
+  await page.reload();
+  await expect(pick(page, "answer")).toHaveValue(long);
   await pick(page, "answer").fill("half written");
   await page.reload();
   await expect(pick(page, "answer")).toHaveValue("half written");
@@ -1356,14 +1367,135 @@ test("T10 成功のあとの新しい報告は別のタブの下書きを消さ�
   await second.close();
   await pick(page, "new-report").click();
   await expect(pick(page, "answer")).toHaveValue("second tab");
+  await pick(page, "answer").fill("saved again");
+  expect(await stored(page)).toContain("saved again");
+});
+test("T10 成功のあとに開いた別のタブの下書きへ同意を引き継がない", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expectReceipt(page);
+  const second = await context.newPage();
+  await mockReport(second, 504, { outcome: "unknown" });
+  await open(second);
+  await fill(second);
+  await send(second);
+  await expectLocked(second);
+  await second.close();
+  await pick(page, "new-report").click();
+  await expectLocked(page);
+  await expect(pick(page, "consent")).not.toBeChecked();
+  await page.getByRole("button", { name: "Mock verification" }).click();
+  await expect(pick(page, "submit")).toBeDisabled();
+});
+test("T10 成功のあと下書きを消せないときは空で上書きする", async ({
+  page,
+  context,
+}) => {
+  await context.addInitScript(failRemove);
+  await setup(context);
+  await open(page);
+  await fill(page);
+  const before = (await draft(page)).submissionId;
+  await send(page);
+  await expectReceipt(page);
+  expect(await stored(page)).toBe("");
+  await expect(
+    page.getByText("下書きを消せませんでした", { exact: false }),
+  ).toHaveCount(0);
+  const second = await context.newPage();
+  await open(second);
+  await expect(pick(second, "choice-mac")).toBeVisible();
+  expect((await draft(second)).submissionId).not.toBe(before);
+});
+test("T10 消去も上書きもできないときは開き直すと結果不明になり同じIDで送る", async ({
+  page,
+  context,
+}) => {
+  await context.addInitScript(keepStorage);
+  await setup(context);
+  const ids: string[] = [];
+  await routeApi(page, "/reports", async (route) => {
+    const body = route.request().postDataJSON() as { submissionId: string };
+    ids.push(body.submissionId);
+    await route.fulfill({
+      status: ids.length === 1 ? 201 : 200,
+      json: { ...success, outcome: ids.length === 1 ? "created" : "existing" },
+      headers: corsHeaders,
+    });
+  });
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expectReceipt(page);
+  await page.reload();
+  await expectLocked(page);
+  await send(page);
+  await expectReceipt(page);
+  expect(ids).toHaveLength(2);
+  expect(ids[1]).toBe(ids[0]);
+});
+test("T8 鍵を待つ間に離れた画面は鍵を持たない", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  const second = await context.newPage();
+  await second.goto("/report/", { waitUntil: "domcontentloaded" });
+  await second.evaluate(
+    `window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }))`,
+  );
+  await page.close();
+  const third = await context.newPage();
+  await open(third);
+  await expect(pick(third, "choice-mac")).toBeVisible();
+});
+test("T8 鍵が離れたあとに渡されても持たない", async ({ page, context }) => {
+  // The lock arrives late and ignores the cancellation.
+  await context.addInitScript(
+    `if (!sessionStorage.getItem("late")) {
+      sessionStorage.setItem("late", "1");
+      LockManager.prototype.request = (name, options, callback) =>
+        new Promise((resolve) => { window.request = options; window.grant = () => { window.kept = callback(); resolve(window.kept); }; });
+    }`,
+  );
+  await setup(context);
+  await page.goto("/report/");
+  const result = await page.evaluate<{
+    cancelled: boolean;
+    kept: boolean;
+  }>(`(() => {
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    const cancelled = window.request.signal.aborted;
+    window.grant();
+    return { cancelled, kept: window.kept instanceof Promise };
+  })()`);
+  expect(result).toEqual({ cancelled: true, kept: false });
+  await page.evaluate(
+    `window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }))`,
+  );
+  await expect(pick(page, "choice-mac")).toBeVisible();
+});
+test("T10 受付画面を使えないタブはほかのタブを止めない", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await routeApi(page, "/apps", (route) => route.abort());
+  await page.goto("/report/");
+  await expect(
+    page.getByText("受付画面を使えません。", { exact: false }),
+  ).toBeVisible();
+  const second = await context.newPage();
+  await open(second);
 });
 test("T10 成功のあと下書きを消せなくても新しい報告は別の送信ID", async ({
   page,
   context,
 }) => {
-  await context.addInitScript(
-    "Storage.prototype.removeItem = () => { throw new Error('disabled'); };",
-  );
+  await context.addInitScript(keepStorage);
   await setup(context);
   await open(page);
   await fill(page);

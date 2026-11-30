@@ -170,6 +170,25 @@ for (const scheme of modes)
           }
         }
         await screenshot("chat");
+        await page.locator(".report-notice summary").focus();
+        await page.keyboard.press("Enter");
+        const details = await page.evaluate<
+          Record<string, string> & { height: number }
+        >(`(() => {
+          const node = document.querySelector(".report-notice summary");
+          const style = getComputedStyle(node);
+          const box = getComputedStyle(node.closest(".report-notice"));
+          return { height: node.getBoundingClientRect().height, text: style.color, outline: style.outlineColor, outlineStyle: style.outlineStyle, background: box.backgroundColor };
+        })()`);
+        expect(details.height).toBeGreaterThanOrEqual(44);
+        expect(details.outlineStyle).toBe("solid");
+        expect(
+          contrast(details.outline, details.background),
+        ).toBeGreaterThanOrEqual(3);
+        expect(
+          contrast(details.text, details.background),
+        ).toBeGreaterThanOrEqual(4.5);
+        await page.keyboard.press("Enter");
         async function checkStates(target = page) {
           const found = await target.evaluate<
             { name: string; fg: string; bg: string; min: number }[]

@@ -38,6 +38,7 @@
   let saveNotice;
   let clearNotice;
   let releaseTab;
+  let lockRequest;
   // Set while the page is kept for history navigation, where another tab may take over.
   let suspended = false;
   // Lets a draft that could not be cleared after sending be ignored.
@@ -191,6 +192,12 @@
     if (suspended) return;
     try {
       localStorage.removeItem(STORAGE);
+      return;
+    } catch {
+      // Fall through: an empty value also counts as no draft.
+    }
+    try {
+      localStorage.setItem(STORAGE, "");
     } catch {
       clearNotice = "visible";
     }
@@ -231,18 +238,20 @@
     if (!navigator.locks) return Promise.resolve(true);
     return new Promise((resolve) => {
       const controller = new AbortController();
+      lockRequest = controller;
       const timer = setTimeout(() => controller.abort(), TAB_WAIT_MS);
       navigator.locks
-        .request(
-          STORAGE,
-          { signal: controller.signal },
-          () =>
-            new Promise((release) => {
-              clearTimeout(timer);
-              releaseTab = release;
-              resolve(true);
-            }),
-        )
+        .request(STORAGE, { signal: controller.signal }, () => {
+          clearTimeout(timer);
+          if (suspended) {
+            resolve(false);
+            return;
+          }
+          return new Promise((release) => {
+            releaseTab = release;
+            resolve(true);
+          });
+        })
         .catch(() => {
           clearTimeout(timer);
           // A refusal other than the timeout means the lock is unavailable here.
@@ -1264,6 +1273,9 @@
   async function openDraft() {
     draft = load() ?? fresh(config.apps.length === 1 ? config.apps[0].id : "");
     language = draft.language;
+    // Consent given for an earlier report does not carry over.
+    consent = false;
+    token = "";
     save();
     if (locked()) {
       preview = draft.sent;
@@ -1281,6 +1293,7 @@
   async function startAfterSuccess() {
     if (busy) return;
     busy = true;
+    render();
     const held = await holdTab();
     busy = false;
     preview = undefined;
@@ -1308,18 +1321,20 @@
       await openDraft();
     } catch {
       screen = "apps-error";
+      letGoOfTab();
       render();
     }
   }
   window.addEventListener("pagehide", (event) => {
     if (!event.persisted) return;
     suspended = true;
+    lockRequest?.abort();
     letGoOfTab();
   });
   window.addEventListener("pageshow", (event) => {
     if (!event.persisted) return;
     // The receipt is shown only once, and that screen holds no draft.
-    if (screen === "success") suspended = false;
+    if (screen === "success" && !busy) suspended = false;
     else location.reload();
   });
   void initialize();
