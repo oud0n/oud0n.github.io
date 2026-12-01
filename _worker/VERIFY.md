@@ -1,5 +1,5 @@
 # intake-worker 検証仕様
-対象: SPEC.md（更新 2026-11-29）
+対象: SPEC.md（更新 2026-12-01）
 実行: `cd _worker && npm test`、`npx tsc --noEmit`、`npx wrangler deploy --dry-run --env staging`・`--env production`（S3 で用意）、`npm run e2e`（S4、`e2e/`・`playwright.config.ts`）
 版: Vitest は 4.1 系に固定（`@cloudflare/vitest-pool-workers` 0.23.0 が対応する範囲。このパッケージは `@cloudflare/vitest-plugin` に改名済みで、移行は別に判断する）。模擬の fetcher は受け取った設定で必ず `new Request` を作り、実行環境が受け付けない設定を見逃さない。
 環境: Vitest＋`@cloudflare/vitest-pool-workers`（GitHub・Turnstile は模擬、時計は差し替え）、`wrangler dev`、試験の環境（S7）、本番（S8）
@@ -23,7 +23,10 @@
 ## 性能の受入条件
 | 機能 ID・試験 ID | 入力規模 | 測定環境・測る区間 | 回数・集計方法 | 指標と上限 | 測定方法 |
 |---|---|---|---|---|---|
-| `intake.submit`・T13 | 最大の入力（各項目の上限ちょうど） | 試験の環境の Workers、1リクエスト | 初回（JWT の署名あり）と2回目以降 | CPU 10ms 以内、1102 が出ない | ダッシュボードの CPU 時間 |
+| `intake.submit`・T13 | 大きい入力（本文 5,674字まで確認。各項目の上限をすべて使うと Mac で 5,975字）と短い入力 | 試験の環境・本番の Workers、使い捨ての Workers（送信処理は同じ、外部は模擬）、1リクエスト | 試験の環境で初回（JWT の署名あり）と大きい入力、本番で1回、使い捨てで30回（毎回署名、中央値・最大・10ms 超の回数） | CPU の超過による打ち切り（1102）が出ない。ときどき 10ms を超えるのは許容（計画 案12、D28・D29） | `wrangler tail` の `cpuTime`・`outcome` |
+
+- 結果（2026-11-30〜12-01）: 試験の環境 7ms（初回）・8ms（5,674字）、本番 14ms（短い入力1件）、使い捨て30回は中央値 6ms・最大 19ms・10ms 超3回、打ち切り0回。打ち切りが起きないことの証明ではない。照合（一覧の取得）の CPU と、長いバッククォートなどで本文が膨らむ入力は測っていない
+- 見直すとき: Cloudflare の警告、打ち切り、報告者からの「結果不明」の連絡（D29）
 
 ## 未自動化
 - GitHub 上の表示（T12、試験用リポジトリで目で確かめる）
