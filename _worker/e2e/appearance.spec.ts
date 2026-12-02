@@ -305,6 +305,19 @@ for (const scheme of modes)
         ).toBe(true);
         await screenshot("preview");
         await checkStates();
+        // The review in English must not overflow either.
+        await page.locator("#en").click();
+        await expect(page.locator("#submit")).toHaveText("Submit report");
+        expect(
+          await page.evaluate<boolean>(
+            "document.documentElement.scrollWidth <= innerWidth",
+          ),
+        ).toBe(true);
+        await screenshot("preview-en");
+        await page.locator("#ja").click();
+        await page.locator("#consent").check();
+        await page.getByRole("button", { name: "Mock verification" }).click();
+        await expect(page.locator("#submit")).toBeEnabled();
         const corsHeaders = {
           "Access-Control-Allow-Origin": "http://127.0.0.1:8765",
         };
@@ -320,6 +333,11 @@ for (const scheme of modes)
         await page.locator("#submit").click();
         await expect(page.locator("#new-report")).toBeVisible();
         await checkStates();
+        expect(
+          await page.evaluate<boolean>(
+            "document.documentElement.scrollWidth <= innerWidth",
+          ),
+        ).toBe(true);
         await screenshot("unknown");
         await page.unroute("http://127.0.0.1:8787/reports");
         await page.locator("#consent").check();

@@ -2049,7 +2049,21 @@ for (const path of ["/preview", "/reports"] as const)
       );
       await expect(top).toBeFocused();
       await expect(page.locator(".report-field-error")).toHaveCount(0);
-      await expect(pick(page, "copy")).toBeVisible();
+      // The review still matches the text after a /reports 400; a /preview
+      // 400 has none, so the typed answers are listed.
+      await pick(page, "copy").click();
+      await expect
+        .poll(() => page.evaluate("navigator.clipboard.readText()"))
+        .toBe(
+          path === "/reports"
+            ? formatted.title + "\n\n" + formatted.body
+            : listText({
+                platform: "Mac",
+                version: "macOS 27.2",
+                summary: "Example",
+                what: "Observed",
+              }),
+        );
       await pick(page, "en").click();
       await expect(
         page.locator(".report-form > p.report-error").first(),
@@ -2752,3 +2766,150 @@ for (const state of ["unsent", "unknown"] as const)
       });
     },
   );
+
+for (const path of ["/preview", "/reports"] as const)
+  test(
+    "T10 " +
+      path +
+      "の400（platform）は選んであるWindowsでなく最初のラジオへフォーカスする",
+    async ({ page, context }) => {
+      await setup(context);
+      await routeApi(page, path, (route) =>
+        route.fulfill({
+          status: 400,
+          json: {
+            outcome: "not_created",
+            reason: "invalid_field",
+            field: "platform",
+          },
+          headers: corsHeaders,
+        }),
+      );
+      await open(page);
+      await fillForm(page, "Example", { platform: "windows" });
+      await pick(page, "review").click();
+      if (path === "/reports") {
+        await expect(pick(page, "preview-title")).toBeVisible();
+        await send(page);
+      }
+      await expectForm(page);
+      await expect(fieldError(page, "platform")).toContainText(
+        "受け付けられませんでした。",
+      );
+      await expect(radio(page, "windows")).toBeChecked();
+      await expect(radio(page, "mac")).toBeFocused();
+    },
+  );
+test("T8 検査のエラーは選んである欄があっても最初のラジオへフォーカスする（未選択）", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  await pick(page, "review").click();
+  await expect(fieldError(page, "platform")).toHaveText("選んでください。");
+  await expect(radio(page, "mac")).toBeFocused();
+  // Returning to edit without a problem keeps the chosen radio focused.
+  await fillForm(page, "Example", { platform: "ipad" });
+  await pick(page, "review").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  await pick(page, "back").click();
+  await expect(radio(page, "ipad")).toBeFocused();
+});
+test("T8 長すぎから空にすると入力してくださいに替わり空から長すぎにすると字数の文だけになる", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  await radio(page, "mac").check();
+  await input(page, "version").fill("1.0");
+  await input(page, "what").fill("Observed");
+  const summary = input(page, "summary");
+  // long -> empty
+  await summary.fill("y".repeat(81));
+  await pick(page, "review").click();
+  await expect(summary).toBeFocused();
+  await expect(fieldError(page, "summary")).toHaveCount(0);
+  await expect(summary).toHaveAttribute("aria-invalid", "true");
+  await summary.fill("");
+  await expect(fieldError(page, "summary")).toHaveText("入力してください。");
+  await expect(count(page, "summary")).not.toHaveClass(/report-error/);
+  await expect(summary).toHaveAttribute("aria-invalid", "true");
+  await expect(summary).toHaveAttribute(
+    "aria-describedby",
+    "hint-summary count-summary error-summary",
+  );
+  // empty -> long
+  await summary.fill("y".repeat(82));
+  await expect(fieldError(page, "summary")).toHaveCount(0);
+  await expect(count(page, "summary")).toHaveText(
+    "いま 82字／80字まで。あと2字減らしてください。",
+  );
+  await expect(summary).toHaveAttribute("aria-invalid", "true");
+  await expect(summary).toHaveAttribute(
+    "aria-describedby",
+    "hint-summary count-summary",
+  );
+  // Fixed: every mark goes.
+  await summary.fill("Example");
+  await expect(fieldError(page, "summary")).toHaveCount(0);
+  await expect(summary).toHaveAttribute("aria-invalid", "false");
+  await expect(count(page, "summary")).not.toHaveClass(/report-error/);
+});
+test("T8 入力の途中で初めて保存に失敗したらその場で一度だけ知らせる", async ({
+  page,
+  context,
+}) => {
+  // Saving fails only once the summary holds "full", as when storage fills up.
+  await context.addInitScript(
+    `const set = Storage.prototype.setItem; Storage.prototype.setItem = function (key, value) { if (String(value).includes("full")) throw new DOMException("quota", "QuotaExceededError"); set.call(this, key, value); };`,
+  );
+  await setup(context);
+  await open(page);
+  const notice = page.getByText("この環境では下書きを保存できません。");
+  await input(page, "summary").fill("half");
+  await expect(notice).toHaveCount(0);
+  await input(page, "summary").fill("half full");
+  await expect(notice).toHaveCount(1);
+  // It stays while typing goes on, and is not shown twice.
+  await input(page, "summary").pressSequentially(" more");
+  await expect(notice).toHaveCount(1);
+  await expect(input(page, "summary")).toBeFocused();
+  // The notice comes before the band, as when shown on opening.
+  expect(
+    await page.evaluate(
+      `!!(document.querySelector("#save-notice").compareDocumentPosition(document.querySelector(".report-notice")) & Node.DOCUMENT_POSITION_FOLLOWING)`,
+    ),
+  ).toBe(true);
+  await radio(page, "mac").check();
+  await expect(notice).toHaveCount(0);
+  await input(page, "summary").fill("still full");
+  await expect(notice).toHaveCount(0);
+});
+test("T8 未送信の下書きのアプリが今の設定に無いときは捨てずに文字を残す", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await seed(
+    page,
+    site,
+    freshDraft({
+      appId: "removed",
+      texts: { platform: "mac", summary: "Kept", what: "Kept what" },
+    }),
+  );
+  await open(page);
+  await expectForm(page);
+  const saved = await draft(page);
+  expect(saved.submissionId).toBe("N".repeat(22));
+  expect(saved.appId).toBe("laploupe");
+  expect(saved.texts).toEqual({
+    platform: "mac",
+    summary: "Kept",
+    what: "Kept what",
+  });
+  await expect(input(page, "summary")).toHaveValue("Kept");
+  await expect(radio(page, "mac")).toBeChecked();
+});

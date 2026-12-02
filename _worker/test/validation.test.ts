@@ -57,9 +57,13 @@ test.each(
 )("T1 %s 上限 %i ちょうどと1コードポイント超え", async (id, limit) => {
   const f = makeFixture();
   const p = await f.payload();
-  p.answers[id] = " 😀e\u0301" + "a".repeat(limit - 3) + " ";
+  // Surrounding spaces are trimmed before counting; the emoji and the combining
+  // mark count as one code point each.
+  const exact = "😀e\u0301" + "a".repeat(limit - 3);
+  expect([...exact]).toHaveLength(limit);
+  p.answers[id] = " " + exact + " ";
   expect((await f.request("/preview", p)).status).toBe(200);
-  p.answers[id] += "b";
+  p.answers[id] = " " + exact + "b ";
   expect(
     (await assertResult(await f.request("/preview", p), 400, "not_created"))
       .field,

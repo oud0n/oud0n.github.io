@@ -187,7 +187,8 @@
     const known = appList.some((a) => a.id === value.appId);
     if (value.sending || value.state !== "unsent")
       return known && value.sent !== null;
-    return known || value.appId === "";
+    // An app no longer offered is handled when opening; the text is kept.
+    return true;
   }
   function newId() {
     return btoa(
@@ -526,10 +527,35 @@
     draft.texts[q.id] = text;
     // The review was made from other text, so it no longer stands.
     draft.sent = null;
-    if (errors[q.id] === "server" || (errors[q.id] && !fieldProblem(q, text)))
-      delete errors[q.id];
+    // A checked problem follows the text; the server's goes once it is rewritten.
+    if (errors[q.id] === "server") delete errors[q.id];
+    else if (errors[q.id]) {
+      const problem = fieldProblem(q, text);
+      if (problem) errors[q.id] = problem;
+      else delete errors[q.id];
+    }
     decorate(q);
     save();
+    showSaveNotice();
+  }
+  function saveNoticeNode() {
+    const node = el(
+      "p",
+      tr(
+        "この環境では下書きを保存できません。",
+        "Drafts cannot be saved in this browser.",
+      ),
+      "notice",
+    );
+    node.id = "save-notice";
+    return node;
+  }
+  // A save can first fail while typing, so tell it there and then.
+  function showSaveNotice() {
+    if (saveNotice !== "visible" || document.getElementById("save-notice"))
+      return;
+    const band = root.querySelector(".report-notice");
+    root.insertBefore(saveNoticeNode(), band);
   }
   function selectApp(appId) {
     draft = fresh(appId);
@@ -582,10 +608,8 @@
       );
       input.id = "field-" + q.id;
       input.value = text;
-      input.addEventListener("input", () => {
-        dismissNotices();
-        editField(q, input.value);
-      });
+      // Typing keeps a notice that a failed save just showed.
+      input.addEventListener("input", () => editField(q, input.value));
       // Enter in a one-line field reviews, except while it confirms a conversion.
       if (q.type === "line")
         input.addEventListener("keydown", (event) => {
@@ -605,10 +629,12 @@
     parent.append(box);
     decorate(q);
   }
-  function focusField(id) {
+  // A problem is announced on the first radio (plan 13 §3.2); otherwise the
+  // chosen one keeps the focus, as arrow keys expect.
+  function focusField(id, isProblem = false) {
     const box = document.getElementById("box-" + id);
     (
-      box?.querySelector("input:checked") ??
+      (isProblem ? null : box?.querySelector("input:checked")) ??
       box?.querySelector("input, textarea")
     )?.focus();
   }
@@ -636,7 +662,7 @@
     errors = target === "field" ? { [fieldId]: "server" } : {};
     formNotice = target === "field" ? undefined : "updated";
     render();
-    if (target === "field") focusField(fieldId);
+    if (target === "field") focusField(fieldId, true);
     else focusCurrent();
   }
   function review() {
@@ -650,7 +676,7 @@
     errors = problems;
     if (Object.keys(problems).length) {
       render();
-      focusField(formQuestions().find((q) => problems[q.id]).id);
+      focusField(formQuestions().find((q) => problems[q.id]).id, true);
       return;
     }
     void makePreview();
@@ -733,7 +759,7 @@
       errors = selectedApp() ? problems : { [APP_FIELD]: "choose" };
       screen = "form";
       render();
-      focusField(formQuestions().find((q) => errors[q.id]).id);
+      focusField(formQuestions().find((q) => errors[q.id]).id, true);
       return;
     }
     busy = true;
@@ -1296,18 +1322,7 @@
       node.id = "clear-notice";
       root.append(node);
     }
-    if (saveNotice === "visible") {
-      const node = el(
-        "p",
-        tr(
-          "この環境では下書きを保存できません。",
-          "Drafts cannot be saved in this browser.",
-        ),
-        "notice",
-      );
-      node.id = "save-notice";
-      root.append(node);
-    }
+    if (saveNotice === "visible") root.append(saveNoticeNode());
     if (draft?.ageWarning)
       root.append(
         el(
@@ -1421,7 +1436,7 @@
   // An unsent draft always opens the form; only the user asks for a review.
   function openDraft() {
     draft = load() ?? fresh(defaultAppId());
-    if (!draft.appId) draft.appId = defaultAppId();
+    if (!selectedApp()) draft.appId = defaultAppId();
     language = draft.language;
     // Consent given for an earlier report does not carry over.
     consent = false;
