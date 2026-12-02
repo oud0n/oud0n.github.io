@@ -3012,3 +3012,32 @@ test("T8 2つ目のアプリがある設定で未選択から選ぶと書いた�
   await expect(input(page, "summary")).toHaveValue("");
   expect((await draft(page)).submissionId).not.toBe("N".repeat(22));
 });
+
+test("T8 保存できない環境で開いて100ms以内に打っても通知は1つだけで選択で消える", async ({
+  page,
+  context,
+}) => {
+  await context.addInitScript(
+    "Storage.prototype.setItem = () => { throw new Error('disabled'); };",
+  );
+  await setup(context);
+  await page.goto("/report/");
+  // Type before the opening notice is filled in (it waits 100ms).
+  await expect(input(page, "what")).toBeVisible();
+  await input(page, "what").fill("typed at once");
+  await expect(pick(page, "save-notice")).toHaveCount(1);
+  await page.waitForTimeout(300);
+  expect(
+    await page.evaluate(`document.querySelectorAll("[id=save-notice]").length`),
+  ).toBe(1);
+  await expect(
+    page.getByText("この環境では下書きを保存できません。"),
+  ).toHaveCount(1);
+  await radio(page, "mac").check();
+  await expect(
+    page.getByText("この環境では下書きを保存できません。"),
+  ).toHaveCount(0);
+  expect(
+    await page.evaluate(`document.querySelectorAll("[id=save-notice]").length`),
+  ).toBe(0);
+});

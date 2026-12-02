@@ -570,7 +570,9 @@
   // fill it once the region is in the page, unless it was dismissed meanwhile.
   function fillSlotLater(slot, text, noticeId, isWanted) {
     setTimeout(() => {
-      if (slot.isConnected && isWanted()) fillSlot(slot, text, noticeId);
+      // Typing may already have shown the same notice by its field.
+      if (slot.isConnected && isWanted() && !document.getElementById(noticeId))
+        fillSlot(slot, text, noticeId);
     }, LIVE_DELAY_MS);
   }
   // A save can first fail while typing, so tell it there and then, in the
