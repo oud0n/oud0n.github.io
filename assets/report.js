@@ -536,7 +536,7 @@
     }
     decorate(q);
     save();
-    showSaveNotice();
+    showSaveNotice(q);
   }
   function saveNoticeNode() {
     const node = el(
@@ -548,17 +548,21 @@
       "notice",
     );
     node.id = "save-notice";
+    // A status, not an error: plan 13 §3.2 keeps role="alert" off the form.
+    node.setAttribute("role", "status");
     return node;
   }
-  // A save can first fail while typing, so tell it there and then.
-  function showSaveNotice() {
+  // A save can first fail while typing, so tell it there and then, right after
+  // the field being edited where it can be seen.
+  function showSaveNotice(q) {
     if (saveNotice !== "visible" || document.getElementById("save-notice"))
       return;
-    const band = root.querySelector(".report-notice");
-    root.insertBefore(saveNoticeNode(), band);
+    document.getElementById("box-" + q.id)?.after(saveNoticeNode());
   }
+  // Choosing the first app keeps what was typed; changing it starts afresh.
   function selectApp(appId) {
-    draft = fresh(appId);
+    if (draft.appId) draft = fresh(appId);
+    else draft = { ...draft, appId, sent: null };
     errors = {};
     formNotice = undefined;
     returned = false;
@@ -1436,7 +1440,11 @@
   // An unsent draft always opens the form; only the user asks for a review.
   function openDraft() {
     draft = load() ?? fresh(defaultAppId());
-    if (!selectedApp()) draft.appId = defaultAppId();
+    if (!selectedApp()) {
+      draft.appId = defaultAppId();
+      // The review was for another app.
+      draft.sent = null;
+    }
     language = draft.language;
     // Consent given for an earlier report does not carry over.
     consent = false;

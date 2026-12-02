@@ -2857,35 +2857,54 @@ test("T8 長すぎから空にすると入力してくださいに替わり空�
   await expect(summary).toHaveAttribute("aria-invalid", "false");
   await expect(count(page, "summary")).not.toHaveClass(/report-error/);
 });
-test("T8 入力の途中で初めて保存に失敗したらその場で一度だけ知らせる", async ({
+test("T8 入力の途中で初めて保存に失敗したらその欄の直後に一度だけ知らせる（390px）", async ({
   page,
   context,
 }) => {
-  // Saving fails only once the summary holds "full", as when storage fills up.
+  // Saving fails only once the description holds "full", as when storage fills up.
   await context.addInitScript(
     `const set = Storage.prototype.setItem; Storage.prototype.setItem = function (key, value) { if (String(value).includes("full")) throw new DOMException("quota", "QuotaExceededError"); set.call(this, key, value); };`,
   );
   await setup(context);
+  await page.setViewportSize({ width: 390, height: 844 });
   await open(page);
   const notice = page.getByText("この環境では下書きを保存できません。");
-  await input(page, "summary").fill("half");
+  await input(page, "what").fill("half");
   await expect(notice).toHaveCount(0);
-  await input(page, "summary").fill("half full");
+  await input(page, "what").fill("half full");
   await expect(notice).toHaveCount(1);
-  // It stays while typing goes on, and is not shown twice.
-  await input(page, "summary").pressSequentially(" more");
-  await expect(notice).toHaveCount(1);
-  await expect(input(page, "summary")).toBeFocused();
-  // The notice comes before the band, as when shown on opening.
+  await expect(pick(page, "save-notice")).toHaveAttribute("role", "status");
+  // It sits right after the field being typed in, inside the viewport.
   expect(
     await page.evaluate(
-      `!!(document.querySelector("#save-notice").compareDocumentPosition(document.querySelector(".report-notice")) & Node.DOCUMENT_POSITION_FOLLOWING)`,
+      `document.querySelector("#box-what").nextElementSibling?.id`,
     ),
-  ).toBe(true);
+  ).toBe("save-notice");
+  const box = await page.evaluate<{ top: number; bottom: number }>(
+    `(() => { const r = document.querySelector("#save-notice").getBoundingClientRect(); return { top: r.top, bottom: r.bottom }; })()`,
+  );
+  expect(box.top).toBeGreaterThanOrEqual(0);
+  expect(box.bottom).toBeLessThanOrEqual(844);
+  // It stays while typing goes on, and is not shown twice.
+  await input(page, "what").pressSequentially(" more");
+  await expect(notice).toHaveCount(1);
+  await expect(input(page, "what")).toBeFocused();
+  // The next choice or button dismisses it, and it is not shown again.
   await radio(page, "mac").check();
   await expect(notice).toHaveCount(0);
-  await input(page, "summary").fill("still full");
+  await input(page, "what").fill("still full");
   await expect(notice).toHaveCount(0);
+});
+test("T8 保存できない通知は開いたときにもrole=statusで出る", async ({
+  page,
+  context,
+}) => {
+  await context.addInitScript(
+    "Storage.prototype.setItem = () => { throw new Error('disabled'); };",
+  );
+  await setup(context);
+  await open(page);
+  await expect(pick(page, "save-notice")).toHaveAttribute("role", "status");
 });
 test("T8 未送信の下書きのアプリが今の設定に無いときは捨てずに文字を残す", async ({
   page,
@@ -2912,4 +2931,42 @@ test("T8 未送信の下書きのアプリが今の設定に無いときは捨�
   });
   await expect(input(page, "summary")).toHaveValue("Kept");
   await expect(radio(page, "mac")).toBeChecked();
+});
+
+test("T8 2つ目のアプリがある設定で未選択から選ぶと書いた文字を残し確認の内容は捨てる", async ({
+  page,
+  context,
+}) => {
+  const second: App = { ...apps[0], id: "second", name: "Second app" };
+  await setup(context, false, [...apps, second]);
+  await seed(
+    page,
+    site,
+    freshDraft({
+      appId: "removed",
+      texts: { platform: "mac", summary: "Kept", what: "Kept what" },
+      sent: { answers: { summary: "Kept" }, ...formatted },
+    }),
+  );
+  await open(page);
+  // The unknown app is dropped, the review with it, and the text stays.
+  let saved = await draft(page);
+  expect(saved.appId).toBe("");
+  expect(saved.sent).toBeNull();
+  expect(saved.texts).toEqual({
+    platform: "mac",
+    summary: "Kept",
+    what: "Kept what",
+  });
+  await radio(page, "laploupe", "app").check();
+  await expect(input(page, "summary")).toHaveValue("Kept");
+  await expect(radio(page, "mac")).toBeChecked();
+  saved = await draft(page);
+  expect(saved.appId).toBe("laploupe");
+  expect(saved.submissionId).toBe("N".repeat(22));
+  expect(saved.texts.what).toBe("Kept what");
+  // Changing to another app starts afresh.
+  await radio(page, "second", "app").check();
+  await expect(input(page, "summary")).toHaveValue("");
+  expect((await draft(page)).submissionId).not.toBe("N".repeat(22));
 });
