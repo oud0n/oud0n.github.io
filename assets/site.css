@@ -137,6 +137,7 @@ a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-
 .report-page .report-options label { display: flex; align-items: center; gap: .5rem; min-height: 44px; box-sizing: border-box; padding: .3rem .9rem; border: 1px solid var(--text-secondary); border-radius: .65rem; cursor: pointer; }
 .report-page .report-options input { width: 1.2rem; height: 1.2rem; margin: 0; accent-color: var(--accent); }
 .report-page .report-options label:has(:checked) { border: 2px solid var(--accent); padding: calc(.3rem - 1px) calc(.9rem - 1px); }
+.report-page .report-live.notice { margin: .4rem 0 1rem; }
 .report-page .report-input { display: block; width: 100%; min-height: 44px; padding: .6rem; background: var(--surface); color: var(--text-primary); border: 1px solid var(--text-secondary); border-radius: .5rem; }
 .report-page textarea { min-height: 7rem; resize: vertical; }
 .report-page .report-error { color: var(--danger); }

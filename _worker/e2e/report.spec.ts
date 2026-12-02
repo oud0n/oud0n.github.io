@@ -734,6 +734,7 @@ test("T8 下書きを消せないときは残る可能性を伝える", async ({
   await expect(
     page.getByText("下書きを消せませんでした", { exact: false }),
   ).toBeVisible();
+  await expect(pick(page, "clear-notice")).toHaveAttribute("role", "status");
   await expect(page.getByText("下書きを保存できません")).toHaveCount(0);
 });
 const freshDraft = (overrides: object = {}) =>
@@ -2871,9 +2872,32 @@ test("T8 入力の途中で初めて保存に失敗したらその欄の直後�
   const notice = page.getByText("この環境では下書きを保存できません。");
   await input(page, "what").fill("half");
   await expect(notice).toHaveCount(0);
+  // The empty live region is already there, takes no space, and is the node
+  // that later receives the text.
+  const before = await page.evaluate<{
+    role: string | null;
+    text: string;
+    height: number;
+    after: string | undefined;
+  }>(`(() => {
+    const slot = document.getElementById("status-what");
+    window.slot = slot;
+    return { role: slot.getAttribute("role"), text: slot.textContent, height: slot.getBoundingClientRect().height, after: slot.previousElementSibling?.id };
+  })()`);
+  expect(before).toEqual({
+    role: "status",
+    text: "",
+    height: 0,
+    after: "box-what",
+  });
   await input(page, "what").fill("half full");
   await expect(notice).toHaveCount(1);
   await expect(pick(page, "save-notice")).toHaveAttribute("role", "status");
+  expect(
+    await page.evaluate(
+      `window.slot === document.getElementById("save-notice") && window.slot.textContent`,
+    ),
+  ).toBe("この環境では下書きを保存できません。");
   // It sits right after the field being typed in, inside the viewport.
   expect(
     await page.evaluate(
@@ -2905,6 +2929,20 @@ test("T8 保存できない通知は開いたときにもrole=statusで出る", 
   await setup(context);
   await open(page);
   await expect(pick(page, "save-notice")).toHaveAttribute("role", "status");
+  await expect(pick(page, "save-notice")).toHaveText(
+    "この環境では下書きを保存できません。",
+  );
+  // Only the filled region shows; the empty ones after each field take no space.
+  for (const id of [
+    "status-platform",
+    "status-version",
+    "status-summary",
+    "status-what",
+  ]) {
+    await expect(pick(page, id)).toHaveAttribute("role", "status");
+    await expect(pick(page, id)).toHaveText("");
+    expect((await pick(page, id).boundingBox())?.height ?? 0).toBe(0);
+  }
 });
 test("T8 未送信の下書きのアプリが今の設定に無いときは捨てずに文字を残す", async ({
   page,
@@ -2944,6 +2982,7 @@ test("T8 2つ目のアプリがある設定で未選択から選ぶと書いた�
     site,
     freshDraft({
       appId: "removed",
+      startedAt: 1700000000000,
       texts: { platform: "mac", summary: "Kept", what: "Kept what" },
       sent: { answers: { summary: "Kept" }, ...formatted },
     }),
@@ -2951,6 +2990,8 @@ test("T8 2つ目のアプリがある設定で未選択から選ぶと書いた�
   await open(page);
   // The unknown app is dropped, the review with it, and the text stays.
   let saved = await draft(page);
+  expect(saved.startedAt).toBe(1700000000000);
+  const startedAt = saved.startedAt;
   expect(saved.appId).toBe("");
   expect(saved.sent).toBeNull();
   expect(saved.texts).toEqual({
@@ -2964,6 +3005,7 @@ test("T8 2つ目のアプリがある設定で未選択から選ぶと書いた�
   saved = await draft(page);
   expect(saved.appId).toBe("laploupe");
   expect(saved.submissionId).toBe("N".repeat(22));
+  expect(saved.startedAt).toBe(startedAt);
   expect(saved.texts.what).toBe("Kept what");
   // Changing to another app starts afresh.
   await radio(page, "second", "app").check();

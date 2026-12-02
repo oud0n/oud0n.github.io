@@ -10,6 +10,8 @@
   const TURNSTILE_RETRY_MS = 5000;
   // Long enough for a reloaded page to let go of its own lock.
   const TAB_WAIT_MS = 1000;
+  // Long enough for assistive technology to notice a new live region first.
+  const LIVE_DELAY_MS = 100;
   const RETENTION_MS = 30 * 86400000;
   const DEFAULT_ISSUES = "https://github.com/oud0n/laploupe/issues";
   const TURNSTILE_URL =
@@ -538,26 +540,46 @@
     save();
     showSaveNotice(q);
   }
-  function saveNoticeNode() {
-    const node = el(
-      "p",
-      tr(
-        "この環境では下書きを保存できません。",
-        "Drafts cannot be saved in this browser.",
-      ),
-      "notice",
+  function saveText() {
+    return tr(
+      "この環境では下書きを保存できません。",
+      "Drafts cannot be saved in this browser.",
     );
-    node.id = "save-notice";
-    // A status, not an error: plan 13 §3.2 keeps role="alert" off the form.
+  }
+  function clearText() {
+    return tr(
+      "下書きを消せませんでした。この端末に残っている可能性があります。",
+      "The draft could not be cleared and may remain on this device.",
+    );
+  }
+  // An empty live region placed ahead of its text, so the text is announced
+  // when it arrives. A status, not an error: plan 13 §3.2 keeps role="alert"
+  // off the form. Empty, it takes no space.
+  function liveSlot(id) {
+    const node = el("div", undefined, "report-live");
+    node.id = id;
     node.setAttribute("role", "status");
     return node;
   }
-  // A save can first fail while typing, so tell it there and then, right after
-  // the field being edited where it can be seen.
+  function fillSlot(slot, text, noticeId) {
+    slot.textContent = text;
+    slot.classList.add("notice");
+    slot.id = noticeId;
+  }
+  // Text put into a region created in the same render may go unannounced, so
+  // fill it once the region is in the page, unless it was dismissed meanwhile.
+  function fillSlotLater(slot, text, noticeId, isWanted) {
+    setTimeout(() => {
+      if (slot.isConnected && isWanted()) fillSlot(slot, text, noticeId);
+    }, LIVE_DELAY_MS);
+  }
+  // A save can first fail while typing, so tell it there and then, in the
+  // region right after the field being edited where it can be seen.
   function showSaveNotice(q) {
     if (saveNotice !== "visible" || document.getElementById("save-notice"))
       return;
-    document.getElementById("box-" + q.id)?.after(saveNoticeNode());
+    const slot = document.getElementById("status-" + q.id);
+    if (slot) fillSlot(slot, saveText(), "save-notice");
   }
   // Choosing the first app keeps what was typed; changing it starts afresh.
   function selectApp(appId) {
@@ -630,7 +652,7 @@
       count.id = "count-" + q.id;
       box.append(input, count);
     }
-    parent.append(box);
+    parent.append(box, liveSlot("status-" + q.id));
     decorate(q);
   }
   // A problem is announced on the first radio (plan 13 §3.2); otherwise the
@@ -1314,19 +1336,23 @@
       );
       return;
     }
-    if (clearNotice === "visible") {
-      const node = el(
-        "p",
-        tr(
-          "下書きを消せませんでした。この端末に残っている可能性があります。",
-          "The draft could not be cleared and may remain on this device.",
-        ),
-        "notice",
+    const clearSlot = liveSlot("clear-status");
+    const saveSlot = liveSlot("save-status");
+    root.append(clearSlot, saveSlot);
+    if (clearNotice === "visible")
+      fillSlotLater(
+        clearSlot,
+        clearText(),
+        "clear-notice",
+        () => clearNotice === "visible",
       );
-      node.id = "clear-notice";
-      root.append(node);
-    }
-    if (saveNotice === "visible") root.append(saveNoticeNode());
+    if (saveNotice === "visible")
+      fillSlotLater(
+        saveSlot,
+        saveText(),
+        "save-notice",
+        () => saveNotice === "visible",
+      );
     if (draft?.ageWarning)
       root.append(
         el(
