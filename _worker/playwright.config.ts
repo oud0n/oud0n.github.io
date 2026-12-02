@@ -2,7 +2,7 @@ import { defineConfig } from "@playwright/test";
 const base = process.env.REPORT_BASE_DIR;
 if (!base)
   throw new Error(
-    "Set REPORT_BASE_DIR to a checkout of the site before this change (6a500d2).",
+    "Set REPORT_BASE_DIR to a checkout of the published site to compare against (3b9b0f3 for plan 13).",
   );
 export default defineConfig({
   testDir: "./e2e",

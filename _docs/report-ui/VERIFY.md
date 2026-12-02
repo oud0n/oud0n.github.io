@@ -21,7 +21,7 @@
 - iOS シミュレータの Safari（計画 §5 の合格条件。主担当が行う）
 
 ## 実行証拠
-- 正本: 持ち主の手元の `notes/tasks/bug-report-intake/TASKS.json` と `work/bug-report-intake-qa/`（S10 は `s10/`）
+- 正本: 持ち主の手元の `notes/tasks/bug-report-intake/TASKS.json` と `work/bug-report-intake-qa/`（S10 は `s10/`、S11 のレビューと修正は `s11/`、公開は `s12/`、最終の確認は `s13/`）
 
 ## ケースの対応（案13）
 
