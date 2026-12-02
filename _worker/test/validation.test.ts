@@ -3,11 +3,32 @@ import { apps, type App } from "../src/apps";
 import {
   assertResult,
   makeFixture,
+  optionalApp,
   standardAnswers,
   type Payload,
 } from "./fixture";
 
-test.each(["platform", "summary", "what", "steps", "os"])(
+test("T1 LapLoupeの質問は4項目ですべて必須・上限は80・80・2,000", () => {
+  expect(
+    apps[0].questions.map((q) => [
+      q.id,
+      q.type,
+      q.required,
+      q.type === "choice" ? q.choices.map((c) => c.value) : q.maxLength,
+    ]),
+  ).toEqual([
+    [
+      "platform",
+      "choice",
+      true,
+      ["mac", "windows", "iphone", "ipad", "browser"],
+    ],
+    ["version", "line", true, 80],
+    ["summary", "line", true, 80],
+    ["what", "multiline", true, 2000],
+  ]);
+});
+test.each(["platform", "version", "summary", "what"])(
   "T1 必須欠け %s",
   async (id) => {
     const f = makeFixture();
@@ -18,7 +39,7 @@ test.each(["platform", "summary", "what", "steps", "os"])(
     ).toBe(id);
   },
 );
-test.each(["platform", "summary", "what", "steps", "os"])(
+test.each(["platform", "version", "summary", "what"])(
   "T1 必須空白 %s",
   async (id) => {
     const f = makeFixture();
@@ -88,6 +109,30 @@ test.each([
     field,
   );
 });
+test.each(["os", "steps", "expected", "appVersion", "device", "logger"])(
+  "T1 前の項目 %s は知らない項目として400",
+  async (id) => {
+    const f = makeFixture();
+    const payload = await f.payload();
+    for (const path of ["/preview", "/reports"]) {
+      const body = { ...payload, answers: { ...payload.answers, [id]: "x" } };
+      expect(
+        (await assertResult(await f.request(path, body), 400, "not_created"))
+          .field,
+      ).toBe(id);
+    }
+  },
+);
+test.each(["mac", "windows", "iphone", "ipad", "browser"])(
+  "T1 選択肢 %s は通る",
+  async (value) => {
+    const f = makeFixture();
+    const p = await f.payload({
+      answers: { ...standardAnswers, platform: value },
+    });
+    expect((await f.request("/preview", p)).status).toBe(200);
+  },
+);
 test("T1 壊れたJSON", async () => {
   const f = makeFixture();
   await assertResult(
@@ -188,15 +233,34 @@ test("T1 架空の2つ目のアプリの質問・ラベル・投稿先", async (
   expect(f.calls.at(-1)?.url.pathname).toBe("/repos/oud0n/example/issues");
 });
 test("T1 任意項目なし", async () => {
-  const f = makeFixture();
+  const f = makeFixture({ apps: [optionalApp] });
   const p = await f.payload({ answers: standardAnswers });
   expect((await f.request("/preview", p)).status).toBe(200);
 });
+test("T1 GET /apps は名前と日英の案内を配る（platformには案内なし）", async () => {
+  const f = makeFixture();
+  const data = await (
+    await f.request("/apps")
+  ).json<{
+    apps: {
+      questions: { id: string; ja: string; en: string; hint?: object }[];
+    }[];
+  }>();
+  expect(data.apps[0].questions.map((q) => [q.id, q.ja, q.en, q.hint])).toEqual(
+    apps[0].questions.map((q) => [q.id, q.ja, q.en, q.hint]),
+  );
+  expect(data.apps[0].questions[0].hint).toBeUndefined();
+  for (const q of data.apps[0].questions.slice(1))
+    expect(q.hint).toMatchObject({
+      ja: expect.any(String),
+      en: expect.any(String),
+    });
+});
 
 test.each(["\u200b", "\u2060\u0007 ", "\u202e\n\ufeff"])(
-  "T1 見えない文字だけの必須は400・任意は空欄",
+  "T1 見えない文字だけの必須は400・任意は空欄（試験用の任意の項目）",
   async (text) => {
-    const f = makeFixture();
+    const f = makeFixture({ apps: [optionalApp] });
     const preview = (answers: Record<string, string>) =>
       f.request("/preview", {
         appId: "laploupe",
@@ -206,10 +270,10 @@ test.each(["\u200b", "\u2060\u0007 ", "\u202e\n\ufeff"])(
     const required = await preview({ summary: text });
     expect(required.status).toBe(400);
     expect(await required.json()).toMatchObject({ field: "summary" });
-    const optional = await preview({ expected: text });
+    const optional = await preview({ logger: text });
     expect(optional.status).toBe(200);
     expect((await optional.json<{ body: string }>()).body).not.toContain(
-      "本来どうなってほしかったか",
+      "計測器",
     );
   },
 );

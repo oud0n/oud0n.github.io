@@ -2,6 +2,9 @@
 
 (() => {
   const STORAGE = "oudon-report-draft";
+  // The draft's format marker. Drafts without it (the chat screen's) are discarded,
+  // and the chat screen discards these because they have no `answers`/`pending`.
+  const DRAFT_FORMAT = 2;
   const TIMEOUT_MS = 45000;
   // A persistent widget error fires again right after a reset, so space out retries.
   const TURNSTILE_RETRY_MS = 5000;
@@ -14,6 +17,21 @@
   // The same characters the worker drops or spells out when formatting.
   const INVISIBLE =
     /[\p{Cc}\u2028\u2029\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/gu;
+  // Every name validation.ts can report besides question IDs (400 `field`), plus
+  // the submission fields it rejects with 403. These keep the plan 12 handling.
+  const FIXED_FIELDS = [
+    "body",
+    "appId",
+    "submissionId",
+    "answers",
+    "consent",
+    "hash",
+    "honeypot",
+    "startedAt",
+    "turnstileToken",
+  ];
+  // The app chooser is laid out and checked like a choice question.
+  const APP_FIELD = "app";
   const root = document.getElementById("report-root");
   const initialLanguage = navigator.language.toLowerCase().startsWith("ja")
     ? "ja"
@@ -22,8 +40,6 @@
   let config;
   let draft;
   let screen = "loading";
-  let questionIndex = 0;
-  let editing = false;
   let preview;
   let token = "";
   let consent = false;
@@ -34,6 +50,12 @@
   let widget;
   let turnstileLoading;
   let turnstileRetry;
+  // Problems shown under the form's fields, by question ID. Kept only on screen.
+  let errors = {};
+  // "updated" while the form shows that the service changed its questions.
+  let formNotice;
+  // Set when a 400 brought the form back, which offers the copy button.
+  let returned = false;
   // undefined, "visible" until the next operation, then "done".
   let saveNotice;
   let clearNotice;
@@ -71,6 +93,102 @@
         ? "unknown"
         : "unsent";
   }
+  // While the result is unknown, a 409 with other content or any 400 means the
+  // same report can no longer be accepted, so waiting will not help.
+  function staleAfter(state, status, outcome) {
+    return (
+      state === "unknown" &&
+      ((status === 409 && outcome === "not_created") || status === 400)
+    );
+  }
+  // Where a 400 for an unsent report leads: "field" (that field on the form),
+  // "updated" (the form's top: the service changed) or "fixed" (plan 12 handling).
+  function invalidTarget(field, questionList) {
+    if (typeof field !== "string") return "fixed";
+    if (questionList.some((q) => q.id === field)) return "field";
+    return FIXED_FIELDS.includes(field) ? "fixed" : "updated";
+  }
+  function cleanAnswer(text) {
+    return text.replace(INVISIBLE, "").trim() ? text.trim() : "";
+  }
+  function answerLength(text) {
+    return [...cleanAnswer(text)].length;
+  }
+  // undefined when the text is acceptable, otherwise "choose", "empty" or "long".
+  function fieldProblem(q, text) {
+    const value = cleanAnswer(text);
+    if (!value)
+      return q.required
+        ? q.type === "choice"
+          ? "choose"
+          : "empty"
+        : undefined;
+    if (q.type === "choice")
+      return q.choices.some((c) => c.value === text) ? undefined : "choose";
+    return [...value].length > q.maxLength ? "long" : undefined;
+  }
+  // The answers sent for review: checked, trimmed, empty optional ones left out.
+  function checkForm(questionList, texts) {
+    const problems = {};
+    const answers = {};
+    for (const q of questionList) {
+      const text = texts[q.id] ?? "";
+      const problem = fieldProblem(q, text);
+      if (problem) problems[q.id] = problem;
+      else if (cleanAnswer(text))
+        answers[q.id] = q.type === "choice" ? text : cleanAnswer(text);
+    }
+    return { problems, answers };
+  }
+  function isRecord(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+  function isTextMap(value) {
+    return (
+      isRecord(value) &&
+      Object.values(value).every((text) => typeof text === "string")
+    );
+  }
+  function validPreview(value) {
+    return (
+      isRecord(value) &&
+      typeof value.title === "string" &&
+      typeof value.body === "string" &&
+      typeof value.hash === "string" &&
+      /^[a-f0-9]{64}$/.test(value.hash)
+    );
+  }
+  function validSent(value) {
+    return validPreview(value) && isTextMap(value.answers);
+  }
+  // An unsent draft is checked for shape only, so text that is empty, too long or
+  // for a question no longer asked survives. A sent one needs what was sent.
+  function validDraft(value, appList) {
+    if (
+      !isRecord(value) ||
+      value.format !== DRAFT_FORMAT ||
+      !["ja", "en"].includes(value.language) ||
+      !["unsent", "unknown", "exhausted"].includes(value.state) ||
+      typeof value.sending !== "boolean" ||
+      (value.dailyLimit !== undefined &&
+        typeof value.dailyLimit !== "boolean") ||
+      (value.ageWarning !== undefined &&
+        typeof value.ageWarning !== "boolean") ||
+      (value.stale !== undefined && typeof value.stale !== "boolean") ||
+      !Number.isFinite(value.startedAt) ||
+      !Number.isFinite(value.idAt) ||
+      typeof value.submissionId !== "string" ||
+      !/^[A-Za-z0-9_-]{22}$/.test(value.submissionId) ||
+      typeof value.appId !== "string" ||
+      !isTextMap(value.texts) ||
+      (value.sent !== null && !validSent(value.sent))
+    )
+      return false;
+    const known = appList.some((a) => a.id === value.appId);
+    if (value.sending || value.state !== "unsent")
+      return known && value.sent !== null;
+    return known || value.appId === "";
+  }
   function newId() {
     return btoa(
       String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))),
@@ -89,99 +207,22 @@
   function tr(ja, en) {
     return language === "ja" ? ja : en;
   }
-  function fresh(appId = "", answers = {}) {
+  function fresh(appId = "", texts = {}) {
     const now = Date.now();
     return {
+      format: DRAFT_FORMAT,
       appId,
-      answers,
-      // Text typed but not yet confirmed, by question.
-      pending: {},
+      // What is typed in each field, as typed.
+      texts,
       language,
       startedAt: now,
       idAt: now,
       submissionId: newId(),
       state: "unsent",
       sending: false,
+      // The checked answers sent for review and the title, body and hash returned.
       sent: null,
     };
-  }
-  function validPreview(value) {
-    return (
-      value &&
-      typeof value.title === "string" &&
-      typeof value.body === "string" &&
-      typeof value.hash === "string" &&
-      /^[a-f0-9]{64}$/.test(value.hash)
-    );
-  }
-  function cleanAnswer(text) {
-    return text.replace(INVISIBLE, "").trim() ? text.trim() : "";
-  }
-  function answerLength(text) {
-    return [...cleanAnswer(text)].length;
-  }
-  function validAnswer(q, answer) {
-    return (
-      typeof answer === "string" &&
-      (!cleanAnswer(answer)
-        ? !q.required
-        : q.type === "choice"
-          ? q.choices.some((c) => c.value === answer)
-          : answerLength(answer) <= q.maxLength)
-    );
-  }
-  function validDraft(value) {
-    if (
-      !value ||
-      !["ja", "en"].includes(value.language) ||
-      !["unsent", "unknown", "exhausted"].includes(value.state) ||
-      typeof value.sending !== "boolean" ||
-      (value.dailyLimit !== undefined &&
-        typeof value.dailyLimit !== "boolean") ||
-      (value.ageWarning !== undefined &&
-        typeof value.ageWarning !== "boolean") ||
-      !Number.isFinite(value.startedAt) ||
-      !Number.isFinite(value.idAt) ||
-      typeof value.submissionId !== "string" ||
-      !/^[A-Za-z0-9_-]{22}$/.test(value.submissionId) ||
-      !value.answers ||
-      typeof value.answers !== "object" ||
-      Array.isArray(value.answers)
-    )
-      return false;
-    if (
-      (value.sending || value.state !== "unsent" || value.sent !== null) &&
-      !validPreview(value.sent)
-    )
-      return false;
-    if (value.stale !== undefined && typeof value.stale !== "boolean")
-      return false;
-    const app = config.apps.find((a) => a.id === value.appId);
-    if (
-      !value.pending ||
-      typeof value.pending !== "object" ||
-      Array.isArray(value.pending) ||
-      !Object.entries(value.pending).every(
-        ([id, text]) =>
-          typeof text === "string" && app?.questions.some((q) => q.id === id),
-      )
-    )
-      return false;
-    if (!app)
-      return (
-        value.appId === "" &&
-        value.state === "unsent" &&
-        !value.sending &&
-        Object.keys(value.answers).length === 0
-      );
-    if (
-      (value.state !== "unsent" || value.sending) &&
-      !app.questions.every((q) => Object.hasOwn(value.answers, q.id))
-    )
-      return false;
-    return Object.entries(value.answers).every(([id, answer]) =>
-      app.questions.some((q) => q.id === id && validAnswer(q, answer)),
-    );
   }
   function save() {
     if (!draft || suspended) return;
@@ -208,6 +249,8 @@
   function dismissNotices() {
     if (saveNotice) saveNotice = "done";
     if (clearNotice) clearNotice = "done";
+    for (const id of ["save-notice", "clear-notice"])
+      document.getElementById(id)?.remove();
   }
   function load() {
     let raw;
@@ -225,7 +268,7 @@
       clearStorage();
       return null;
     }
-    if (!validDraft(value)) {
+    if (!validDraft(value, config.apps)) {
       clearStorage();
       return null;
     }
@@ -266,24 +309,38 @@
     releaseTab?.();
     releaseTab = undefined;
   }
+  function defaultAppId() {
+    return config.apps.length === 1 ? config.apps[0].id : "";
+  }
   function selectedApp() {
     return config?.apps.find((a) => a.id === draft?.appId);
   }
   function questions() {
     return selectedApp()?.questions ?? [];
   }
-  function firstMissing() {
-    return questions().findIndex((q) => !Object.hasOwn(draft.answers, q.id));
+  function appQuestion() {
+    return {
+      id: APP_FIELD,
+      ja: "どのアプリですか",
+      en: "Which app?",
+      required: true,
+      type: "choice",
+      choices: config.apps.map((a) => ({
+        value: a.id,
+        ja: a.name,
+        en: a.name,
+      })),
+    };
+  }
+  // The form's fields in order, the app chooser first when there is a choice.
+  function formQuestions() {
+    return [...(config.apps.length > 1 ? [appQuestion()] : []), ...questions()];
+  }
+  function fieldText(q) {
+    return q.id === APP_FIELD ? draft.appId : (draft.texts[q.id] ?? "");
   }
   function locked() {
     return draft?.state !== "unsent";
-  }
-  function payload() {
-    return {
-      appId: draft.appId,
-      submissionId: draft.submissionId,
-      answers: draft.answers,
-    };
   }
 
   function el(tag, content, className) {
@@ -395,195 +452,247 @@
   function focusCurrent() {
     root.querySelector("[data-current]")?.focus();
   }
-  function setQuestion(index, isEditing = false, nextMessage) {
-    questionIndex = index;
-    editing = isEditing;
-    screen = "chat";
-    preview = undefined;
-    consent = false;
-    token = "";
-    message = nextMessage;
-    render();
-    focusCurrent();
-  }
-  function answer(q, value) {
-    dismissNotices();
-    if (!validAnswer(q, value)) {
-      document.getElementById("answer-error").textContent = tr(
-        "必須項目または文字数を確認してください。",
-        "Check the required answer and character limit.",
+  function problemText(problem) {
+    if (problem === "choose")
+      return tr("選んでください。", "Please choose one.");
+    if (problem === "empty")
+      return tr("入力してください。", "Please fill this in.");
+    if (problem === "server")
+      return tr(
+        "受け付けられませんでした。受付側が更新された可能性があります。直しても同じなら、ページを開き直してください（入力は残ります）。",
+        "Not accepted. The service may have been updated. If it still fails after you correct it, reload this page (your input is kept).",
       );
-      return;
-    }
-    draft.answers[q.id] = cleanAnswer(value);
-    delete draft.pending[q.id];
-    draft.sent = null;
-    save();
-    if (editing && firstMissing() === -1) {
-      if (questionIndex + 1 < questions().length)
-        setQuestion(questionIndex + 1, true);
-      else toPreview();
-    } else {
-      const next = firstMissing();
-      if (next === -1) toPreview();
-      else setQuestion(next);
-    }
+    // Too long: the character count already says how many to remove.
+    return undefined;
   }
-  // Unconfirmed text is never sent, so it must be settled before the preview.
-  function toPreview() {
-    const index = questions().findIndex((q) =>
-      Object.hasOwn(draft.pending, q.id),
-    );
-    if (index === -1) void makePreview();
-    else setQuestion(index, true);
+  function countText(q, text) {
+    const length = answerLength(text);
+    const over = length - q.maxLength;
+    const used = length.toLocaleString("en");
+    const limit = q.maxLength.toLocaleString("en");
+    return {
+      over: over > 0,
+      text:
+        over > 0
+          ? tr(
+              `いま ${used}字／${limit}字まで。あと${over.toLocaleString("en")}字減らしてください。`,
+              `${used} / ${limit} characters. Remove ${over.toLocaleString("en")} to continue.`,
+            )
+          : tr(
+              `いま ${used}字／${limit}字まで`,
+              `${used} / ${limit} characters`,
+            ),
+    };
   }
-  function displayAnswer(q, value) {
-    if (!value) return tr("（飛ばした）", "(Skipped)");
-    return q.type === "choice"
-      ? (q.choices.find((c) => c.value === value)?.[language] ?? value)
-      : value;
-  }
-  function chat() {
-    const log = el("div", undefined, "report-log");
-    log.setAttribute("role", "log");
-    log.setAttribute("aria-live", "polite");
-    root.append(log);
-    if (!selectedApp()) {
-      log.append(
-        el("p", tr("どのアプリですか", "Which app?"), "report-question"),
-      );
-      const list = actions(log);
-      for (const app of config.apps)
-        button(
-          app.name,
-          () => {
-            draft.appId = app.id;
-            draft.answers = {};
-            save();
-            setQuestion(0);
-          },
-          list,
-        );
-      list.firstElementChild?.setAttribute("data-current", "");
-      return;
+  // Brings a field's count, problem text and ARIA state up to date in place,
+  // so typing never rebuilds the field under the cursor.
+  function decorate(q) {
+    const box = document.getElementById("box-" + q.id);
+    if (!box) return;
+    const text = fieldText(q);
+    const ids = [];
+    if (q.hint) ids.push("hint-" + q.id);
+    let over = false;
+    if (q.type !== "choice") {
+      const count = document.getElementById("count-" + q.id);
+      const shown = countText(q, text);
+      over = shown.over;
+      count.textContent = shown.text;
+      count.classList.toggle("report-error", over);
+      ids.push(count.id);
     }
-    questions().forEach((q, index) => {
-      if (index > questionIndex && !Object.hasOwn(draft.answers, q.id)) return;
-      const bubble = el("p", q[language], "report-question");
-      if (index === questionIndex) bubble.id = "question-label";
-      log.append(bubble);
-      if (Object.hasOwn(draft.answers, q.id)) {
-        const reply = el("div", undefined, "report-answer");
-        reply.append(el("p", displayAnswer(q, draft.answers[q.id])));
-        button(
-          tr("直す", "Edit"),
-          () => setQuestion(index, true),
-          reply,
-          "edit-" + q.id,
-        );
-        log.append(reply);
+    const problem = problemText(errors[q.id]);
+    let error = document.getElementById("error-" + q.id);
+    if (problem) {
+      if (!error) {
+        error = el("p", undefined, "report-error report-field-error");
+        error.id = "error-" + q.id;
+        box.append(error);
       }
-    });
-    const q = questions()[questionIndex];
-    if (!q) return;
-    const panel = el("section");
-    panel.setAttribute("aria-labelledby", "question-label");
-    const controls = actions(panel);
-    if (q.type === "choice") {
-      for (const choice of q.choices)
-        button(
-          choice[language],
-          () => answer(q, choice.value),
-          controls,
-          "choice-" + choice.value,
-        );
-      controls.firstElementChild?.setAttribute("data-current", "");
+      error.textContent = problem;
+      ids.push(error.id);
+    } else error?.remove();
+    const invalid = String(over || Boolean(errors[q.id]));
+    const described =
+      q.type === "choice" ? box : box.querySelector("#field-" + q.id);
+    if (ids.length) described.setAttribute("aria-describedby", ids.join(" "));
+    else described.removeAttribute("aria-describedby");
+    if (q.type === "choice")
+      for (const radio of box.querySelectorAll("input"))
+        radio.setAttribute("aria-invalid", invalid);
+    else described.setAttribute("aria-invalid", invalid);
+  }
+  function editField(q, text) {
+    draft.texts[q.id] = text;
+    // The review was made from other text, so it no longer stands.
+    draft.sent = null;
+    if (errors[q.id] === "server" || (errors[q.id] && !fieldProblem(q, text)))
+      delete errors[q.id];
+    decorate(q);
+    save();
+  }
+  function selectApp(appId) {
+    draft = fresh(appId);
+    errors = {};
+    formNotice = undefined;
+    returned = false;
+    save();
+    render();
+    document.getElementById("choice-" + APP_FIELD + "-" + appId)?.focus();
+  }
+  function field(parent, q) {
+    const choice = q.type === "choice";
+    const box = el(choice ? "fieldset" : "div", undefined, "report-field");
+    box.id = "box-" + q.id;
+    const name = el(choice ? "legend" : "label", q[language]);
+    if (!choice) name.htmlFor = "field-" + q.id;
+    if (!q.required)
+      name.append(el("span", tr("任意", "Optional"), "report-optional"));
+    box.append(name);
+    if (q.hint) {
+      const hint = el("p", q.hint[language], "report-hint");
+      hint.id = "hint-" + q.id;
+      box.append(hint);
+    }
+    const text = fieldText(q);
+    if (choice) {
+      const options = el("div", undefined, "report-options");
+      for (const option of q.choices) {
+        const label = el("label");
+        const radio = el("input");
+        radio.type = "radio";
+        radio.name = "field-" + q.id;
+        radio.id = "choice-" + q.id + "-" + option.value;
+        radio.value = option.value;
+        radio.checked = text === option.value;
+        radio.addEventListener("change", () => {
+          dismissNotices();
+          if (q.id === APP_FIELD) selectApp(option.value);
+          else editField(q, option.value);
+        });
+        label.append(radio, el("span", option[language]));
+        options.append(label);
+      }
+      box.append(options);
     } else {
       const input = el(
         q.type === "line" ? "input" : "textarea",
         undefined,
         "report-input",
       );
-      input.id = "answer";
-      input.value = draft.pending[q.id] ?? draft.answers[q.id] ?? "";
+      input.id = "field-" + q.id;
+      input.value = text;
       input.addEventListener("input", () => {
-        if (input.value === (draft.answers[q.id] ?? ""))
-          delete draft.pending[q.id];
-        else draft.pending[q.id] = input.value;
-        save();
-        showCount();
+        dismissNotices();
+        editField(q, input.value);
       });
-      input.setAttribute("aria-labelledby", "question-label");
-      input.setAttribute("data-current", "");
-      panel.insertBefore(input, controls);
-      const count = el("p");
-      count.id = "answer-count";
-      input.setAttribute("aria-describedby", count.id);
-      const showCount = () => {
-        const length = answerLength(input.value);
-        const over = length - q.maxLength;
-        const used = length.toLocaleString("en");
-        const limit = q.maxLength.toLocaleString("en");
-        count.textContent =
-          over > 0
-            ? tr(
-                `いま ${used}字／${limit}字まで。あと${over.toLocaleString("en")}字減らしてください。`,
-                `${used} / ${limit} characters. Remove ${over.toLocaleString("en")} to continue.`,
-              )
-            : tr(
-                `いま ${used}字／${limit}字まで`,
-                `${used} / ${limit} characters`,
-              );
-        count.classList.toggle("report-error", over > 0);
-        input.setAttribute("aria-invalid", String(over > 0));
-      };
-      showCount();
-      panel.insertBefore(count, controls);
-      button(
-        tr("次へ", "Next"),
-        () => answer(q, input.value),
-        controls,
-        "next",
-        true,
-      );
+      // Enter in a one-line field reviews, except while it confirms a conversion.
       if (q.type === "line")
-        input.addEventListener("keydown", (e) => {
-          if (e.key === "Enter" && !e.isComposing) {
-            e.preventDefault();
-            answer(q, input.value);
+        input.addEventListener("keydown", (event) => {
+          if (
+            event.key === "Enter" &&
+            !event.isComposing &&
+            event.keyCode !== 229
+          ) {
+            event.preventDefault();
+            review();
           }
         });
+      const count = el("p", undefined, "report-count");
+      count.id = "count-" + q.id;
+      box.append(input, count);
     }
-    if (!q.required)
-      button(tr("飛ばす", "Skip"), () => answer(q, ""), controls, "skip");
-    if (editing && firstMissing() === -1)
-      button(
-        tr("確認へ戻る", "Return to preview"),
-        () => {
-          const input = document.getElementById("answer");
-          if (input && !validAnswer(q, input.value)) {
-            document.getElementById("answer-error").textContent = tr(
-              "入力を確認してください。",
-              "Check your answer.",
-            );
-            return;
-          }
-          if (input) draft.answers[q.id] = cleanAnswer(input.value);
-          delete draft.pending[q.id];
-          draft.sent = null;
-          save();
-          toPreview();
-        },
-        controls,
-        "return-preview",
-      );
-    const error = el("p", "", "report-error");
-    error.id = "answer-error";
-    error.setAttribute("role", "alert");
-    panel.append(error);
-    root.append(panel);
+    parent.append(box);
+    decorate(q);
   }
-
+  function focusField(id) {
+    const box = document.getElementById("box-" + id);
+    (
+      box?.querySelector("input:checked") ??
+      box?.querySelector("input, textarea")
+    )?.focus();
+  }
+  function focusFirstField() {
+    const first = formQuestions()[0];
+    if (first) focusField(first.id);
+  }
+  // Plan 13 §3.4: errors stay hidden when returning to edit.
+  function showForm() {
+    screen = "form";
+    preview = undefined;
+    consent = false;
+    token = "";
+    message = undefined;
+    render();
+    focusFirstField();
+  }
+  function returnToForm(target, fieldId) {
+    screen = "form";
+    preview = undefined;
+    consent = false;
+    token = "";
+    message = undefined;
+    returned = true;
+    errors = target === "field" ? { [fieldId]: "server" } : {};
+    formNotice = target === "field" ? undefined : "updated";
+    render();
+    if (target === "field") focusField(fieldId);
+    else focusCurrent();
+  }
+  function review() {
+    if (busy) return;
+    dismissNotices();
+    formNotice = undefined;
+    const { problems } = checkForm(formQuestions(), {
+      ...draft.texts,
+      [APP_FIELD]: draft.appId,
+    });
+    errors = problems;
+    if (Object.keys(problems).length) {
+      render();
+      focusField(formQuestions().find((q) => problems[q.id]).id);
+      return;
+    }
+    void makePreview();
+  }
+  function form() {
+    const section = el("section", undefined, "report-form");
+    if (formNotice === "updated")
+      section.append(
+        focusable(
+          "p",
+          tr(
+            "受付側が更新されました。ページを開き直してください（入力は残ります）。",
+            "The service was updated. Please reload this page (your input is kept).",
+          ),
+          "report-error",
+        ),
+      );
+    if (returned) copyButton(actions(section));
+    root.append(section);
+    for (const q of formQuestions()) field(section, q);
+    const controls = actions(section);
+    button(
+      tr("送信内容を確認する", "Review report"),
+      review,
+      controls,
+      "review",
+      true,
+    );
+    button(
+      tr("下書きを消す", "Clear draft"),
+      () => startNew(false),
+      controls,
+      "clear",
+    );
+  }
+  function displayAnswer(q, text) {
+    const value = cleanAnswer(text ?? "");
+    if (!value) return tr("（なし）", "(None)");
+    return q.type === "choice"
+      ? (q.choices.find((c) => c.value === value)?.[language] ?? value)
+      : value;
+  }
   async function request(path, data) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
@@ -610,6 +719,7 @@
       clearTimeout(timer);
     }
   }
+  // Builds the review from the typed text. Invalid text goes back to the form.
   async function makePreview(nextMessage) {
     if (busy) return;
     if (locked()) {
@@ -618,28 +728,57 @@
       render();
       return;
     }
+    const { problems, answers } = checkForm(questions(), draft.texts);
+    if (!selectedApp() || Object.keys(problems).length) {
+      errors = selectedApp() ? problems : { [APP_FIELD]: "choose" };
+      screen = "form";
+      render();
+      focusField(formQuestions().find((q) => errors[q.id]).id);
+      return;
+    }
     busy = true;
     screen = "preview";
     preview = undefined;
     consent = false;
     token = "";
     message = nextMessage;
+    errors = {};
+    formNotice = undefined;
+    returned = false;
+    draft.sent = null;
+    save();
     render();
     previewWaitMinutes = undefined;
+    let result;
     try {
-      const result = await request("/preview", payload());
-      if (result.status === 429 && result.data?.retryAfterSeconds > 0)
-        previewWaitMinutes = Math.ceil(result.data.retryAfterSeconds / 60);
-      if (!result.ok || !validPreview(result.data))
-        throw new Error("Preview unavailable");
-      preview = result.data;
+      result = await request("/preview", {
+        appId: draft.appId,
+        submissionId: draft.submissionId,
+        answers,
+      });
     } catch {
-      screen = "preview-error";
-    } finally {
-      busy = false;
-      render();
-      focusCurrent();
+      result = undefined;
     }
+    busy = false;
+    if (result?.ok && validPreview(result.data)) {
+      const { title, body, hash } = result.data;
+      draft.sent = { answers, title, body, hash };
+      save();
+      preview = draft.sent;
+    } else if (result?.status === 400) {
+      const target = invalidTarget(result.data?.field, questions());
+      if (target !== "fixed") {
+        returnToForm(target, result.data.field);
+        return;
+      }
+      screen = "preview-error";
+    } else {
+      if (result?.status === 429 && result.data?.retryAfterSeconds > 0)
+        previewWaitMinutes = Math.ceil(result.data.retryAfterSeconds / 60);
+      screen = "preview-error";
+    }
+    render();
+    focusCurrent();
   }
   function removeWidget() {
     clearTimeout(turnstileRetry);
@@ -737,14 +876,18 @@
       }, TURNSTILE_RETRY_MS);
     }
   }
+  // The reviewed title and body while they still match the text, otherwise the
+  // typed answers listed by question.
   function copyText() {
     const formatted =
-      screen === "preview-error" ? undefined : (preview ?? draft.sent);
+      screen === "preview-error"
+        ? undefined
+        : screen === "form"
+          ? draft.sent
+          : (preview ?? draft.sent);
     if (formatted) return formatted.title + "\n\n" + formatted.body;
     return questions()
-      .map(
-        (q) => q[language] + "\n" + displayAnswer(q, draft.answers[q.id] ?? ""),
-      )
+      .map((q) => q[language] + "\n" + displayAnswer(q, draft.texts[q.id]))
       .join("\n\n");
   }
   function copyButton(parent) {
@@ -772,27 +915,22 @@
     status.setAttribute("role", "status");
     parent.append(status);
   }
-  function startNew(keepAnswers) {
-    const appId = keepAnswers
-      ? draft.appId
-      : config.apps.length === 1
-        ? config.apps[0].id
-        : "";
-    const answers = keepAnswers ? { ...draft.answers } : {};
+  function startNew(keepTexts) {
+    const appId = keepTexts ? draft.appId : defaultAppId();
+    const texts = keepTexts ? { ...draft.texts } : {};
     clearStorage();
-    draft = fresh(appId, answers);
+    draft = fresh(appId, texts);
     save();
-    preview = undefined;
     receipt = undefined;
-    message = undefined;
-    consent = false;
-    token = "";
-    setQuestion(0, keepAnswers);
+    errors = {};
+    formNotice = undefined;
+    returned = false;
+    showForm();
   }
   function rotateExpiredId() {
     if (Date.now() - draft.idAt <= RETENTION_MS) return false;
     draft = {
-      ...fresh(draft.appId, { ...draft.answers }),
+      ...fresh(draft.appId, { ...draft.texts }),
       startedAt: draft.startedAt,
       ageWarning: true,
     };
@@ -804,7 +942,7 @@
       busy ||
       !consent ||
       !token ||
-      !preview ||
+      !draft.sent ||
       draft.stale ||
       draft.state === "exhausted"
     )
@@ -813,16 +951,19 @@
       await makePreview();
       return;
     }
+    // A resend uses exactly what was reviewed, whatever the questions are now.
     const data = {
-      ...payload(),
+      appId: draft.appId,
+      submissionId: draft.submissionId,
+      answers: draft.sent.answers,
       startedAt: draft.startedAt,
       consent: true,
       honeypot: document.getElementById("website").value,
-      hash: preview.hash,
+      hash: draft.sent.hash,
       turnstileToken: token,
     };
     const previous = draft.state;
-    draft = { ...draft, ...beginSendState(previous), sent: preview };
+    draft = { ...draft, ...beginSendState(previous) };
     save();
     busy = true;
     for (const lang of ["ja", "en"])
@@ -873,13 +1014,8 @@
         ),
       };
       message = { status: result.status, ...response };
-      // The stored report can no longer match what the worker would post.
-      if (
-        draft.state === "unknown" &&
-        result.status === 409 &&
-        outcome === "not_created"
-      )
-        draft.stale = true;
+      // The stored report can no longer match what the worker would accept.
+      if (staleAfter(draft.state, result.status, outcome)) draft.stale = true;
       draft.dailyLimit =
         draft.state === "unknown" &&
         result.status === 429 &&
@@ -893,16 +1029,13 @@
         await makePreview(message);
         return;
       }
+      const target = invalidTarget(response.field, questions());
       if (
         draft.state === "unsent" &&
         result.status === 400 &&
-        questions().some((q) => q.id === response.field)
+        target !== "fixed"
       ) {
-        setQuestion(
-          questions().findIndex((q) => q.id === response.field),
-          true,
-          message,
-        );
+        returnToForm(target, response.field);
         return;
       }
       consent = false;
@@ -1047,12 +1180,7 @@
     );
     const controls = actions(panel);
     if (!locked())
-      button(
-        tr("戻って直す", "Back to edit"),
-        () => setQuestion(0, true),
-        controls,
-        "back",
-      );
+      button(tr("戻って直す", "Back to edit"), showForm, controls, "back");
     copyButton(controls);
     if (draft.state !== "exhausted" && !draft.stale) {
       const label = el(
@@ -1156,28 +1284,30 @@
       );
       return;
     }
-    if (clearNotice === "visible")
-      root.append(
-        el(
-          "p",
-          tr(
-            "下書きを消せませんでした。この端末に残っている可能性があります。",
-            "The draft could not be cleared and may remain on this device.",
-          ),
-          "notice",
+    if (clearNotice === "visible") {
+      const node = el(
+        "p",
+        tr(
+          "下書きを消せませんでした。この端末に残っている可能性があります。",
+          "The draft could not be cleared and may remain on this device.",
         ),
+        "notice",
       );
-    if (saveNotice === "visible")
-      root.append(
-        el(
-          "p",
-          tr(
-            "この環境では下書きを保存できません。",
-            "Drafts cannot be saved in this browser.",
-          ),
-          "notice",
+      node.id = "clear-notice";
+      root.append(node);
+    }
+    if (saveNotice === "visible") {
+      const node = el(
+        "p",
+        tr(
+          "この環境では下書きを保存できません。",
+          "Drafts cannot be saved in this browser.",
         ),
+        "notice",
       );
+      node.id = "save-notice";
+      root.append(node);
+    }
     if (draft?.ageWarning)
       root.append(
         el(
@@ -1233,12 +1363,9 @@
     }
     // The preview panel shows the notice next to the final text instead.
     if (screen !== "preview") root.append(notice());
-    if (screen === "chat") {
-      if (message) {
-        resultNotice(root);
-        copyButton(actions(root));
-      }
-      chat();
+    if (screen === "form") {
+      form();
+      return;
     }
     if (screen === "preview") previewPanel();
     if (screen === "preview-error") {
@@ -1266,12 +1393,7 @@
         controls,
         "retry",
       );
-      button(
-        tr("戻って直す", "Back to edit"),
-        () => setQuestion(0, true),
-        controls,
-        "back",
-      );
+      button(tr("戻って直す", "Back to edit"), showForm, controls, "back");
       copyButton(controls);
     }
     button(
@@ -1296,24 +1418,23 @@
     render();
     focusCurrent();
   }
-  async function openDraft() {
-    draft = load() ?? fresh(config.apps.length === 1 ? config.apps[0].id : "");
+  // An unsent draft always opens the form; only the user asks for a review.
+  function openDraft() {
+    draft = load() ?? fresh(defaultAppId());
+    if (!draft.appId) draft.appId = defaultAppId();
     language = draft.language;
     // Consent given for an earlier report does not carry over.
     consent = false;
     token = "";
+    errors = {};
+    formNotice = undefined;
+    returned = false;
     save();
     if (locked()) {
       preview = draft.sent;
       screen = "preview";
       render();
-    } else if (Object.keys(draft.pending).length) {
-      const index = questions().findIndex((q) =>
-        Object.hasOwn(draft.pending, q.id),
-      );
-      setQuestion(index, Object.hasOwn(draft.answers, questions()[index].id));
-    } else if (selectedApp() && firstMissing() === -1) await makePreview();
-    else setQuestion(Math.max(0, firstMissing()));
+    } else showForm();
   }
   // The tab was let go after sending, so another tab may have started a draft since.
   async function startAfterSuccess() {
@@ -1325,7 +1446,7 @@
     preview = undefined;
     receipt = undefined;
     message = undefined;
-    if (held) await openDraft();
+    if (held) openDraft();
     else showOtherTab();
   }
   async function initialize() {
@@ -1344,7 +1465,7 @@
       )
         throw new Error("Apps unavailable");
       config = result.data;
-      await openDraft();
+      openDraft();
     } catch {
       screen = "apps-error";
       letGoOfTab();

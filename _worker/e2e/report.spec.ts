@@ -10,18 +10,43 @@ import {
   type BrowserContext,
   type APIRequestContext,
 } from "@playwright/test";
-import { apps } from "../src/apps";
+import { apps, type App } from "../src/apps";
+import { formatReport } from "../src/format";
+import { reportHash } from "../src/hash";
+import { InvalidInput } from "../src/responses";
+import { validateReport, validateSubmission } from "../src/validation";
+import { oldApp } from "./old-questions";
 
 const api = "http://127.0.0.1:8787";
+const site = "http://127.0.0.1:8765";
+// The published screen (3b9b0f3, code as 0eb6ff7), served from REPORT_BASE_DIR.
+const published = "http://127.0.0.1:8766";
 const storage = "oudon-report-draft";
-const config = {
-  apps: apps.map((a) => ({
+const issuesUrl = "https://github.com/oud0n/report-intake-test/issues";
+const appConfig = (list: readonly App[]) =>
+  list.map((a) => ({
     id: a.id,
     name: a.name,
     questions: a.questions,
-    issuesUrl: "https://github.com/oud0n/report-intake-test/issues",
-  })),
-  turnstileSitekey: "mock-sitekey",
+    issuesUrl,
+  }));
+const config = { apps: appConfig(apps), turnstileSitekey: "mock-sitekey" };
+const oldConfig = { ...config, apps: appConfig([oldApp]) };
+// A fictitious app with an optional question; production has none.
+const optionalApp: App = {
+  ...apps[0],
+  questions: [
+    ...apps[0].questions,
+    {
+      id: "logger",
+      ja: "計測器",
+      en: "Logger",
+      hint: { ja: "分かれば", en: "If known" },
+      required: false,
+      type: "line",
+      maxLength: 80,
+    },
+  ],
 };
 const formatted = {
   title: "[不具合 / Bug] Example",
@@ -38,23 +63,45 @@ const script = `window.verification = { resets: 0, options: null }; window.turns
   reset() { verification.resets++; },
   remove() {}
 };`;
+type Sent = {
+  answers: Record<string, string>;
+  title: string;
+  body: string;
+  hash: string;
+};
 type Draft = {
+  format: number;
+  appId: string;
   submissionId: string;
   state: string;
   sending: boolean;
+  stale?: boolean;
   idAt: number;
   startedAt: number;
-  answers: Record<string, string>;
+  texts: Record<string, string>;
+  sent: Sent | null;
 };
 const draft = (page: Page) =>
   page.evaluate<Draft>(`JSON.parse(localStorage.getItem("${storage}"))`);
 const pick = (page: Page, id: string) => page.locator("#" + id);
+const input = (page: Page, id: string) => page.locator("#field-" + id);
+const radio = (page: Page, value: string, question = "platform") =>
+  page.locator(`#choice-${question}-${value}`);
+const fieldError = (page: Page, id: string) => page.locator("#error-" + id);
+const count = (page: Page, id: string) => page.locator("#count-" + id);
 
 const corsHeaders = {
-  "Access-Control-Allow-Origin": "http://127.0.0.1:8765",
+  "Access-Control-Allow-Origin": site,
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type",
 };
+function corsFor(route: Route) {
+  const origin = route.request().headers().origin;
+  return {
+    ...corsHeaders,
+    "Access-Control-Allow-Origin": origin === published ? published : site,
+  };
+}
 async function routeApi(
   page: Page,
   path: string,
@@ -62,14 +109,18 @@ async function routeApi(
 ) {
   await page.route(api + path, async (route) => {
     if (route.request().method() === "OPTIONS") {
-      await route.fulfill({ status: 204, headers: corsHeaders });
+      await route.fulfill({ status: 204, headers: corsFor(route) });
       return;
     }
     await handler(route);
   });
 }
 
-async function setup(context: BrowserContext, real = false, moreApps = false) {
+async function setup(
+  context: BrowserContext,
+  real = false,
+  appList?: readonly App[],
+) {
   // Browser requests never use the real external services, including from the mock widget.
   await context.route("**/*", async (route) => {
     const url = new URL(route.request().url());
@@ -89,52 +140,106 @@ async function setup(context: BrowserContext, real = false, moreApps = false) {
       return;
     }
     if (route.request().method() === "OPTIONS") {
-      await route.fulfill({ status: 204, headers: corsHeaders });
+      await route.fulfill({ status: 204, headers: corsFor(route) });
       return;
     }
+    // The published screen sees the questions it was built for.
+    const fromPublished = route.request().headers().origin === published;
     const data =
       url.pathname === "/apps"
-        ? {
-            ...config,
-            apps: moreApps
-              ? [
-                  ...config.apps,
-                  { ...config.apps[0], id: "second", name: "Second app" },
-                ]
-              : config.apps,
-          }
+        ? fromPublished
+          ? oldConfig
+          : { ...config, apps: appConfig(appList ?? apps) }
         : url.pathname === "/preview"
           ? formatted
           : success;
     await route.fulfill({
-      json: url.pathname === "/apps" ? { ...config, ...data } : data,
+      json: data,
       status: url.pathname === "/reports" ? 201 : 200,
-      headers: corsHeaders,
+      headers: corsFor(route),
     });
   });
+}
+// Emulates the worker with another question set, using the worker's own code.
+async function emulate(
+  path: string,
+  body: unknown,
+  app: App,
+): Promise<{ status: number; json: object }> {
+  try {
+    if (path === "/apps")
+      return { status: 200, json: { ...config, apps: appConfig([app]) } };
+    const report =
+      path === "/preview"
+        ? validateReport(body, [app])
+        : validateSubmission(body, [app]);
+    const result = formatReport(report);
+    const hash = await reportHash(report.app.id, result);
+    if (path === "/preview") return { status: 200, json: { ...result, hash } };
+    if ("hash" in report && report.hash !== hash)
+      return {
+        status: 409,
+        json: { outcome: "not_created", reason: "preview_changed" },
+      };
+    return { status: 201, json: success };
+  } catch (error) {
+    if (error instanceof InvalidInput)
+      return { status: error.result.status, json: error.result.body };
+    throw error;
+  }
+}
+async function routeEmulated(page: Page, path: string, app: App) {
+  await routeApi(page, path, async (route) => {
+    const result = await emulate(
+      path,
+      route.request().postDataJSON() as unknown,
+      app,
+    );
+    await route.fulfill({
+      status: result.status,
+      json: result.json,
+      headers: corsFor(route),
+    });
+  });
+}
+function recordPreviews(page: Page) {
+  const bodies: { submissionId: string; answers: Record<string, string> }[] =
+    [];
+  page.on("request", (r) => {
+    if (r.url() === api + "/preview" && r.method() === "POST")
+      bodies.push(r.postDataJSON() as (typeof bodies)[number]);
+  });
+  return bodies;
 }
 async function open(page: Page) {
   await page.goto("/report/");
   await expect(pick(page, "clear")).toBeVisible();
 }
-async function fill(page: Page, summary = "Example", platformSelected = false) {
-  await fillAnswers(page, summary, platformSelected);
-  await expect(pick(page, "preview-title")).toBeVisible();
+// Puts a raw value in an origin's storage before its report screen runs.
+async function seed(page: Page, origin: string, value: string) {
+  await page.goto(origin + "/robots.txt");
+  await page.evaluate(
+    ([key, raw]) => localStorage.setItem(key, raw),
+    [storage, value],
+  );
 }
-async function fillAnswers(
+async function fillForm(
   page: Page,
   summary = "Example",
-  platformSelected = false,
+  { platform = "mac", version = "macOS 27.2", what = "Observed" } = {},
 ) {
-  if (!platformSelected) await pick(page, "choice-mac").click();
-  for (const value of ["macOS", summary, "Observed", "Steps"]) {
-    await pick(page, "answer").fill(value);
-    await pick(page, "next").click();
-  }
-  await pick(page, "skip").click();
-  await pick(page, "skip").click();
-  await pick(page, "skip").click();
-  await pick(page, "skip").click();
+  await radio(page, platform).check();
+  await input(page, "version").fill(version);
+  await input(page, "summary").fill(summary);
+  await input(page, "what").fill(what);
+}
+async function fillAnswers(page: Page, summary = "Example") {
+  await fillForm(page, summary);
+  await pick(page, "review").click();
+}
+async function fill(page: Page, summary = "Example") {
+  await fillAnswers(page, summary);
+  await expect(pick(page, "preview-title")).toBeVisible();
 }
 async function verify(page: Page) {
   await pick(page, "consent").check();
@@ -150,7 +255,7 @@ async function mockReport(page: Page, status: number, result: object) {
     route.fulfill({
       status,
       json: result,
-      headers: corsHeaders,
+      headers: corsFor(route),
     }),
   );
 }
@@ -170,74 +275,426 @@ async function expectLocked(page: Page) {
 async function expectReceipt(page: Page) {
   await expect(page.getByRole("heading", { name: /#1/ })).toBeVisible();
 }
+async function expectForm(page: Page) {
+  await expect(pick(page, "review")).toBeVisible();
+  await expect(pick(page, "preview-title")).toHaveCount(0);
+}
+const listText = (values: Record<string, string>) =>
+  apps[0].questions
+    .map((q) => q.ja + "\n" + (values[q.id] ?? "（なし）"))
+    .join("\n\n");
 
-test("T8 全質問に答え任意を飛ばす", async ({ page, context }) => {
+test("T8 4項目が一度に見え案内は日英・platformに案内なし・空の段落や行き先の無い説明が無い", async ({
+  page,
+  context,
+}) => {
   await setup(context);
   await open(page);
-  await fill(page);
-  expect((await draft(page)).answers).toEqual({
+  const check = async (lang: "ja" | "en") => {
+    for (const q of apps[0].questions) {
+      const box = pick(page, "box-" + q.id);
+      await expect(box).toBeVisible();
+      await expect(
+        box.locator(q.type === "choice" ? "legend" : "label").first(),
+      ).toHaveText(q[lang]);
+      if (q.hint)
+        await expect(pick(page, "hint-" + q.id)).toHaveText(q.hint[lang]);
+      else await expect(box.locator(".report-hint")).toHaveCount(0);
+    }
+    await expect(page.locator(".report-optional")).toHaveCount(0);
+    await expect(page.locator("[role=log]")).toHaveCount(0);
+    for (const value of ["mac", "windows", "iphone", "ipad", "browser"]) {
+      await expect(radio(page, value)).toBeVisible();
+      await expect(radio(page, value)).not.toBeChecked();
+    }
+    await expect(
+      page
+        .locator("#box-platform label")
+        .filter({ hasText: lang === "ja" ? "ブラウザ版" : "Browser" }),
+    ).toBeVisible();
+    const problems = await page.evaluate(`(() => {
+      const out = [];
+      for (const p of document.querySelectorAll("#report-root p"))
+        if (!p.textContent.trim()) out.push("empty paragraph " + p.id);
+      for (const node of document.querySelectorAll("[aria-describedby]"))
+        for (const id of node.getAttribute("aria-describedby").split(" "))
+          if (!document.getElementById(id)) out.push("missing " + id);
+      return out;
+    })()`);
+    expect(problems).toEqual([]);
+  };
+  await check("ja");
+  await expect(pick(page, "box-platform")).not.toHaveAttribute(
+    "aria-describedby",
+  );
+  await expect(input(page, "version")).toHaveAttribute(
+    "aria-describedby",
+    "hint-version count-version",
+  );
+  await expect(pick(page, "review")).toHaveText("送信内容を確認する");
+  await pick(page, "en").click();
+  await check("en");
+});
+test("T8 未選択・空・長すぎを同時に出し最初の項目へフォーカスする", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  const previews = recordPreviews(page);
+  await open(page);
+  await input(page, "summary").fill("x".repeat(85));
+  await input(page, "what").fill("\u200b \u2060");
+  await pick(page, "review").click();
+  await expect(fieldError(page, "platform")).toHaveText("選んでください。");
+  await expect(fieldError(page, "version")).toHaveText("入力してください。");
+  await expect(fieldError(page, "what")).toHaveText("入力してください。");
+  // Too long shows only the count's own sentence.
+  await expect(fieldError(page, "summary")).toHaveCount(0);
+  await expect(count(page, "summary")).toHaveText(
+    "いま 85字／80字まで。あと5字減らしてください。",
+  );
+  await expect(radio(page, "mac")).toBeFocused();
+  for (const value of ["mac", "browser"])
+    await expect(radio(page, value)).toHaveAttribute("aria-invalid", "true");
+  for (const id of ["version", "summary", "what"])
+    await expect(input(page, id)).toHaveAttribute("aria-invalid", "true");
+  await expect(pick(page, "box-platform")).toHaveAttribute(
+    "aria-describedby",
+    "error-platform",
+  );
+  await expect(input(page, "version")).toHaveAttribute(
+    "aria-describedby",
+    "hint-version count-version error-version",
+  );
+  await expect(page.locator("#report-root [role=alert]")).toHaveCount(0);
+  expect(previews).toHaveLength(0);
+  // The first item still missing takes the focus.
+  await radio(page, "ipad").check();
+  await pick(page, "review").click();
+  await expect(input(page, "version")).toBeFocused();
+  await input(page, "version").fill("1.0");
+  await input(page, "what").fill("Observed");
+  await pick(page, "review").click();
+  await expect(input(page, "summary")).toBeFocused();
+  expect(previews).toHaveLength(0);
+});
+test("T8 直して検査に通ると文が消え言語を替えると文も替わる", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  await pick(page, "review").click();
+  await expect(fieldError(page, "version")).toHaveText("入力してください。");
+  await pick(page, "en").click();
+  await expect(fieldError(page, "platform")).toHaveText("Please choose one.");
+  await expect(fieldError(page, "version")).toHaveText("Please fill this in.");
+  // Blank text still fails, so the sentence stays.
+  await input(page, "version").fill("   ");
+  await expect(fieldError(page, "version")).toHaveText("Please fill this in.");
+  await input(page, "version").fill("1.0");
+  await expect(fieldError(page, "version")).toHaveCount(0);
+  await expect(input(page, "version")).toHaveAttribute("aria-invalid", "false");
+  await expect(input(page, "version")).toHaveAttribute(
+    "aria-describedby",
+    "hint-version count-version",
+  );
+  await radio(page, "windows").check();
+  await expect(fieldError(page, "platform")).toHaveCount(0);
+  await expect(radio(page, "windows")).toHaveAttribute("aria-invalid", "false");
+  await expect(fieldError(page, "summary")).toHaveText("Please fill this in.");
+  await pick(page, "ja").click();
+  await expect(fieldError(page, "summary")).toHaveText("入力してください。");
+  // A reload and clearing the draft drop the sentences.
+  await page.reload();
+  await expect(page.locator(".report-field-error")).toHaveCount(0);
+  await pick(page, "review").click();
+  await expect(page.locator(".report-field-error")).toHaveCount(2);
+  await pick(page, "clear").click();
+  await expect(page.locator(".report-field-error")).toHaveCount(0);
+});
+test("T8 1行の欄のEnterは送信内容を確認すると同じ", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  await input(page, "version").press("Enter");
+  await expect(fieldError(page, "platform")).toBeVisible();
+  await fillForm(page);
+  await input(page, "summary").press("Enter");
+  await expect(pick(page, "preview-title")).toBeVisible();
+  await pick(page, "back").click();
+  await input(page, "version").press("Enter");
+  await expect(pick(page, "preview-title")).toBeVisible();
+});
+for (const name of ["isComposing", "keyCode 229"] as const)
+  test(
+    "T8 変換中のEnter（" + name + "）では確認へ進まない",
+    async ({ page, context }) => {
+      await setup(context);
+      const previews = recordPreviews(page);
+      await open(page);
+      await fillForm(page);
+      const composing = name === "isComposing";
+      const dispatched = await page.evaluate<boolean>(`(() => {
+        const event = new KeyboardEvent("keydown", {
+          key: "Enter",
+          isComposing: ${composing},
+          bubbles: true,
+          cancelable: true,
+        });
+        // Safari reports the conversion's Enter only through keyCode 229.
+        if (!${composing})
+          Object.defineProperty(event, "keyCode", { get: () => 229 });
+        return document.getElementById("field-summary").dispatchEvent(event);
+      })()`);
+      // Not cancelled, so the conversion keeps its Enter.
+      expect(dispatched).toBe(true);
+      await page.waitForTimeout(300);
+      await expectForm(page);
+      expect(previews).toHaveLength(0);
+      await expect(page.locator(".report-field-error")).toHaveCount(0);
+    },
+  );
+test("T8 複数行の欄のEnterは改行", async ({ page, context }) => {
+  await setup(context);
+  const previews = recordPreviews(page);
+  await open(page);
+  await fillForm(page, "Example", { what: "first" });
+  await input(page, "what").press("End");
+  await input(page, "what").press("Enter");
+  await page.keyboard.insertText("second");
+  await expect(input(page, "what")).toHaveValue("first\nsecond");
+  await expectForm(page);
+  expect(previews).toHaveLength(0);
+  expect((await draft(page)).texts.what).toBe("first\nsecond");
+});
+test("T8 入力欄の字数を出し上限を超えると減らす字数を出す", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  for (const [id, limit] of [
+    ["version", "80"],
+    ["summary", "80"],
+    ["what", "2,000"],
+  ])
+    await expect(count(page, id)).toHaveText(`いま 0字／${limit}字まで`);
+  // Choices have no count.
+  await expect(pick(page, "box-platform").locator(".report-count")).toHaveCount(
+    0,
+  );
+  for (const id of ["version", "summary", "what"])
+    expect(
+      await count(page, id).evaluate((node) =>
+        node.closest("[aria-live], [role=log], [role=alert], [role=status]"),
+      ),
+    ).toBeNull();
+  const version = input(page, "version");
+  // Text the form treats as empty counts as nothing.
+  await version.fill("\u200b".repeat(100));
+  await expect(count(page, "version")).toHaveText("いま 0字／80字まで");
+  // Counted like the limit: code points, without the surrounding spaces.
+  await version.fill(" " + "😀".repeat(80) + " ");
+  await expect(count(page, "version")).toHaveText("いま 80字／80字まで");
+  await expect(count(page, "version")).not.toHaveClass(/report-error/);
+  await expect(version).toHaveAttribute("aria-invalid", "false");
+  await version.fill("😀".repeat(83));
+  await expect(count(page, "version")).toHaveText(
+    "いま 83字／80字まで。あと3字減らしてください。",
+  );
+  await expect(count(page, "version")).toHaveClass(/report-error/);
+  await expect(version).toHaveAttribute("aria-invalid", "true");
+  await input(page, "summary").fill("y".repeat(81));
+  await expect(count(page, "summary")).toHaveText(
+    "いま 81字／80字まで。あと1字減らしてください。",
+  );
+  await input(page, "what").fill("x".repeat(2000));
+  await expect(count(page, "what")).toHaveText("いま 2,000字／2,000字まで");
+  await input(page, "what").fill("x".repeat(3234));
+  await expect(count(page, "what")).toHaveText(
+    "いま 3,234字／2,000字まで。あと1,234字減らしてください。",
+  );
+  await page.reload();
+  await expect(count(page, "version")).toHaveText(
+    "いま 83字／80字まで。あと3字減らしてください。",
+  );
+  await expect(count(page, "what")).toHaveText(
+    "いま 3,234字／2,000字まで。あと1,234字減らしてください。",
+  );
+  await pick(page, "en").click();
+  await expect(count(page, "version")).toHaveText(
+    "83 / 80 characters. Remove 3 to continue.",
+  );
+  await expect(count(page, "what")).toHaveText(
+    "3,234 / 2,000 characters. Remove 1,234 to continue.",
+  );
+  await version.fill("macOS");
+  await expect(count(page, "version")).toHaveText("5 / 80 characters");
+  await expect(count(page, "version")).not.toHaveClass(/report-error/);
+  await expect(version).toHaveAttribute("aria-invalid", "false");
+  // Too long stops the review like any other problem.
+  await radio(page, "mac").check();
+  await pick(page, "review").click();
+  await expect(input(page, "summary")).toBeFocused();
+  await expect(fieldError(page, "summary")).toHaveCount(0);
+});
+test("T8 見えない文字だけの必須は空とみなす", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await fillForm(page, "\u200b\u2060");
+  await pick(page, "review").click();
+  await expect(fieldError(page, "summary")).toHaveText("入力してください。");
+  await expect(input(page, "summary")).toBeFocused();
+});
+test("T8 4項目に入力して確認へ進むと送った答えを下書きに持つ", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  const previews = recordPreviews(page);
+  await open(page);
+  await fillForm(page, "  Example  ", { version: " macOS 27.2 " });
+  await pick(page, "review").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  const answers = {
     platform: "mac",
+    version: "macOS 27.2",
     summary: "Example",
     what: "Observed",
-    steps: "Steps",
-    expected: "",
-    appVersion: "",
-    os: "macOS",
-    device: "",
-    logger: "",
+  };
+  expect(previews.map((p) => p.answers)).toEqual([answers]);
+  const saved = await draft(page);
+  expect(saved.format).toBe(2);
+  expect(saved.texts).toEqual({
+    platform: "mac",
+    version: " macOS 27.2 ",
+    summary: "  Example  ",
+    what: "Observed",
   });
-});
-test("T8 直して続ける・後ろの答えを保持", async ({ page, context }) => {
-  await setup(context);
-  await open(page);
-  await fill(page);
-  await pick(page, "back").click();
-  await pick(page, "edit-summary").click();
-  await pick(page, "answer").fill("Changed");
-  await pick(page, "next").click();
-  await expect(pick(page, "answer")).toHaveValue("Observed");
-  expect((await draft(page)).answers.steps).toBe("Steps");
-});
-test("T8 直して確認へ戻る", async ({ page, context }) => {
-  await setup(context);
-  await open(page);
-  await fill(page);
-  await pick(page, "back").click();
-  await pick(page, "edit-summary").click();
-  await pick(page, "answer").fill("Changed");
-  await pick(page, "return-preview").click();
-  await expect(pick(page, "preview-title")).toBeVisible();
-  expect((await draft(page)).answers.summary).toBe("Changed");
+  expect(saved.sent).toEqual({ answers, ...formatted });
+  // The chat screen must find nothing it recognises.
+  expect(Object.keys(saved)).not.toContain("answers");
+  expect(Object.keys(saved)).not.toContain("pending");
 });
 test("T8 言語切替と英語で最後まで", async ({ page, context }) => {
   await setup(context);
   await open(page);
-  await pick(page, "choice-browser").click();
+  await radio(page, "browser").check();
+  await input(page, "summary").fill("Example");
   await pick(page, "en").click();
   await expect(page.getByText("Browser", { exact: true })).toBeVisible();
-  await fill(page, "Example", true);
-  expect((await draft(page)).answers.platform).toBe("browser");
+  await expect(radio(page, "browser")).toBeChecked();
+  await expect(input(page, "summary")).toHaveValue("Example");
+  await input(page, "version").fill("Safari 27");
+  await input(page, "what").fill("Observed");
+  await pick(page, "review").click();
   await expect(
     page.getByRole("heading", { name: "Review your report" }),
   ).toBeVisible();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  expect((await draft(page)).sent?.answers.platform).toBe("browser");
+});
+test("T8 書いた文字が再読み込みと言語の切り替えで残る（空・字数超過も）", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  const long = "x".repeat(5000);
+  await radio(page, "iphone").check();
+  await input(page, "what").fill(long);
+  await input(page, "summary").fill("half written");
+  await page.reload();
+  await expect(radio(page, "iphone")).toBeChecked();
+  await expect(input(page, "version")).toHaveValue("");
+  await expect(input(page, "summary")).toHaveValue("half written");
+  await expect(input(page, "what")).toHaveValue(long);
+  await pick(page, "en").click();
+  await expect(input(page, "summary")).toHaveValue("half written");
+  await expect(input(page, "what")).toHaveValue(long);
+  expect((await draft(page)).texts).toEqual({
+    platform: "iphone",
+    summary: "half written",
+    what: long,
+  });
+});
+test("T8 4項目が埋まっていても再読み込みでフォームに留まりpreviewを呼ばない", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  const previews = recordPreviews(page);
+  await open(page);
+  await fillForm(page);
+  const before = await draft(page);
+  await page.reload();
+  await expectForm(page);
+  await page.waitForTimeout(300);
+  expect(previews).toHaveLength(0);
+  await expect(radio(page, "mac")).toBeChecked();
+  for (const [id, value] of [
+    ["version", "macOS 27.2"],
+    ["summary", "Example"],
+    ["what", "Observed"],
+  ])
+    await expect(input(page, id)).toHaveValue(value);
+  expect(await draft(page)).toEqual(before);
+  // Also after a review was made.
+  await pick(page, "review").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  await page.reload();
+  await expectForm(page);
+  await page.waitForTimeout(300);
+  expect(previews).toHaveLength(1);
+});
+test("T8 確認のあと文字を変えると確認の内容を捨てる", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  await fill(page);
+  expect((await draft(page)).sent).not.toBeNull();
+  await pick(page, "back").click();
+  await input(page, "what").fill("rewriting");
+  expect((await draft(page)).sent).toBeNull();
+  await page.reload();
+  await expect(input(page, "what")).toHaveValue("rewriting");
+  await expectForm(page);
+  await pick(page, "review").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  expect((await draft(page)).sent?.answers.what).toBe("rewriting");
 });
 test("T8 再読み込みで下書きと送信IDを保持", async ({ page, context }) => {
   await setup(context);
   await open(page);
-  await pick(page, "choice-mac").click();
+  await radio(page, "mac").check();
   const before = await draft(page);
   await page.reload();
-  await expect(pick(page, "answer")).toBeVisible();
+  await expect(radio(page, "mac")).toBeChecked();
   expect(await draft(page)).toEqual(before);
 });
-test("T8 下書き消去で送信ID変更", async ({ page, context }) => {
+test("T8 下書きを消すと入力と文が消え送信IDが変わる", async ({
+  page,
+  context,
+}) => {
   await setup(context);
   await open(page);
+  await input(page, "summary").fill("Example");
+  await pick(page, "review").click();
+  await expect(page.locator(".report-field-error")).toHaveCount(3);
   const before = await draft(page);
   await pick(page, "clear").click();
   const after = await draft(page);
   expect(after.submissionId).toMatch(/^[A-Za-z0-9_-]{22}$/);
   expect(after.submissionId).not.toBe(before.submissionId);
+  expect(after.texts).toEqual({});
+  await expect(input(page, "summary")).toHaveValue("");
+  await expect(page.locator(".report-field-error")).toHaveCount(0);
+  await expect(radio(page, "mac")).toBeFocused();
 });
 test("T8 保存不可でも入力可能", async ({ page, context }) => {
   await context.addInitScript(
@@ -247,10 +704,16 @@ test("T8 保存不可でも入力可能", async ({ page, context }) => {
   await open(page);
   const notice = page.getByText("この環境では下書きを保存できません。");
   await expect(notice).toHaveCount(1);
-  await pick(page, "choice-mac").click();
+  await radio(page, "mac").check();
   await expect(notice).toHaveCount(0);
-  await fill(page, "Example", true);
+  await fillForm(page);
+  await pick(page, "review").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
   await expect(notice).toHaveCount(0);
+  // Nothing was kept, so reopening starts empty.
+  await page.reload();
+  await expect(radio(page, "mac")).not.toBeChecked();
+  await expect(input(page, "summary")).toHaveValue("");
 });
 // A draft can be saved but neither removed nor emptied.
 const failRemove =
@@ -273,30 +736,280 @@ test("T8 下書きを消せないときは残る可能性を伝える", async ({
   ).toBeVisible();
   await expect(page.getByText("下書きを保存できません")).toHaveCount(0);
 });
-test("T8 壊れた下書きを破棄", async ({ page, context }) => {
-  await context.addInitScript(`localStorage.setItem("${storage}", "{broken")`);
+const freshDraft = (overrides: object = {}) =>
+  JSON.stringify({
+    format: 2,
+    appId: "laploupe",
+    texts: {},
+    language: "ja",
+    startedAt: Date.now(),
+    idAt: Date.now(),
+    submissionId: "N".repeat(22),
+    state: "unsent",
+    sending: false,
+    sent: null,
+    ...overrides,
+  });
+for (const [name, value] of [
+  ["JSONでない", "{broken"],
+  ["版の印が無い", freshDraft({ format: undefined })],
+  ["版の印が違う", freshDraft({ format: 1 })],
+  ["書いた文字が文字列でない", freshDraft({ texts: { summary: 1 } })],
+  ["送信中なのに送った内容が無い", freshDraft({ sending: true })],
+  [
+    "結果不明で送った答えが無い",
+    freshDraft({ state: "unknown", sent: formatted }),
+  ],
+] as const)
+  test("T8 壊れた下書きを破棄（" + name + "）", async ({ page, context }) => {
+    await setup(context);
+    await seed(page, site, value);
+    await open(page);
+    const saved = await draft(page);
+    expect(saved.texts).toEqual({});
+    expect(saved.state).toBe("unsent");
+    expect(saved.submissionId).not.toBe("N".repeat(22));
+  });
+// The shape the chat screen (3b9b0f3) saved.
+const oldDraft = (state: "unsent" | "sending" | "unknown") =>
+  JSON.stringify({
+    appId: "laploupe",
+    answers: {
+      platform: "mac",
+      os: "macOS",
+      summary: "Old",
+      what: "Old what",
+      steps: "Old steps",
+      expected: "",
+      appVersion: "",
+      device: "",
+      logger: "",
+    },
+    pending: {},
+    language: "ja",
+    startedAt: Date.now(),
+    idAt: Date.now(),
+    submissionId: "O".repeat(22),
+    state: state === "unknown" ? "unknown" : "unsent",
+    sending: state === "sending",
+    sent: state === "unsent" ? null : formatted,
+  });
+for (const state of ["unsent", "sending", "unknown"] as const)
+  test(
+    "T8 古い形の下書き（" +
+      state +
+      "）は旧版の画面では使え新しい画面で開くと消える",
+    async ({ page, context }) => {
+      await setup(context);
+      // The published screen accepts it, so the shape is the real one.
+      await seed(page, published, oldDraft(state));
+      await page.goto(published + "/report/");
+      await expect(page.locator("#clear")).toBeVisible();
+      expect(
+        await page.evaluate(
+          `JSON.parse(localStorage.getItem("${storage}")).submissionId`,
+        ),
+      ).toBe("O".repeat(22));
+      await seed(page, site, oldDraft(state));
+      await open(page);
+      await expectForm(page);
+      const saved = await draft(page);
+      expect(saved.format).toBe(2);
+      expect(saved.submissionId).not.toBe("O".repeat(22));
+      expect(saved.texts).toEqual({});
+      expect(saved.state).toBe("unsent");
+    },
+  );
+test("T8 別のタブが鍵を持つ間は古い形の下書きは消えない", async ({
+  page,
+  context,
+}) => {
   await setup(context);
   await open(page);
-  expect((await draft(page)).answers).toEqual({});
+  const old = oldDraft("unknown");
+  await page.evaluate(
+    ([key, raw]) => localStorage.setItem(key, raw),
+    [storage, old],
+  );
+  const second = await context.newPage();
+  await second.goto("/report/");
+  await expect(
+    second.getByRole("heading", { name: "別のタブで開いています" }),
+  ).toBeVisible();
+  expect(
+    await second.evaluate<string>(`localStorage.getItem("${storage}")`),
+  ).toBe(old);
+  await page.close();
+  await second.locator("#reopen").click();
+  await expectForm(second);
+  expect((await draft(second)).submissionId).not.toBe("O".repeat(22));
 });
-test("T8 キーボードだけで確認と送信", async ({ page, context }) => {
+test("T8 今の質問に無い項目は残り送られない", async ({ page, context }) => {
+  await setup(context);
+  const previews = recordPreviews(page);
+  await seed(
+    page,
+    site,
+    freshDraft({
+      texts: {
+        platform: "mac",
+        os: "macOS",
+        steps: "Steps",
+        version: "1.0",
+        summary: "Example",
+        what: "Observed",
+      },
+    }),
+  );
+  await open(page);
+  await expect(input(page, "version")).toHaveValue("1.0");
+  await pick(page, "review").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  expect(previews[0].answers).toEqual({
+    platform: "mac",
+    version: "1.0",
+    summary: "Example",
+    what: "Observed",
+  });
+  expect((await draft(page)).texts).toMatchObject({
+    os: "macOS",
+    steps: "Steps",
+  });
+  await send(page);
+  await expectReceipt(page);
+});
+for (const [name, prepare] of [
+  ["何も書いていない", async () => {}],
+  [
+    "versionだけ空",
+    async (page: Page) => {
+      await radio(page, "mac").check();
+      await input(page, "summary").fill("Example");
+      await input(page, "what").fill("Observed");
+    },
+  ],
+  ["全部書いた", (page: Page) => fillForm(page)],
+  [
+    "結果不明",
+    async (page: Page) => {
+      await mockReport(page, 504, { outcome: "unknown" });
+      await fill(page);
+      await send(page);
+      await expectLocked(page);
+    },
+  ],
+] as const)
+  test(
+    "T8 新しい形の下書き（" + name + "）を公開中の画面で開くと捨てられる",
+    async ({ page, context }) => {
+      await setup(context);
+      await open(page);
+      await prepare(page);
+      const raw = await page.evaluate<string>(
+        `localStorage.getItem("${storage}")`,
+      );
+      const id = (JSON.parse(raw) as Draft).submissionId;
+      await page.close();
+      const old = await context.newPage();
+      await seed(old, published, raw);
+      await old.goto(published + "/report/");
+      // The chat screen starts over with its own first question.
+      await expect(old.locator("#choice-mac")).toBeVisible();
+      await expect(old.locator("#new-report")).toHaveCount(0);
+      const saved = await old.evaluate<Record<string, unknown>>(
+        `JSON.parse(localStorage.getItem("${storage}"))`,
+      );
+      expect(saved.submissionId).not.toBe(id);
+      expect(saved.format).toBeUndefined();
+      expect(saved.texts).toBeUndefined();
+      expect(saved.answers).toEqual({});
+    },
+  );
+test("T8 任意の項目を持つ架空のアプリは任意と出て空欄で送れる", async ({
+  page,
+  context,
+}) => {
+  await setup(context, false, [optionalApp]);
+  const previews = recordPreviews(page);
+  await open(page);
+  await expect(pick(page, "box-logger").locator("label").first()).toHaveText(
+    "計測器任意",
+  );
+  await expect(page.locator(".report-optional")).toHaveText(["任意"]);
+  await pick(page, "en").click();
+  await expect(page.locator(".report-optional")).toHaveText(["Optional"]);
+  await pick(page, "ja").click();
+  await fillForm(page);
+  await input(page, "logger").fill("\u200b ");
+  await pick(page, "review").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  expect(previews[0].answers).toEqual({
+    platform: "mac",
+    version: "macOS 27.2",
+    summary: "Example",
+    what: "Observed",
+  });
+  await send(page);
+  await expectReceipt(page);
+});
+test("T8 2つ目のアプリは未選択から選び替えると答え・送信ID・開始時刻が替わる", async ({
+  page,
+  context,
+}) => {
+  const second: App = { ...apps[0], id: "second", name: "Second app" };
+  await setup(context, false, [...apps, second]);
+  await open(page);
+  await expect(page.getByRole("heading", { name: "oudon" })).toBeVisible();
+  await expect(pick(page, "box-app").locator("legend")).toHaveText(
+    "どのアプリですか",
+  );
+  await expect(radio(page, "laploupe", "app")).not.toBeChecked();
+  await expect(radio(page, "second", "app")).not.toBeChecked();
+  await expect(pick(page, "box-platform")).toHaveCount(0);
+  await pick(page, "review").click();
+  await expect(fieldError(page, "app")).toHaveText("選んでください。");
+  await expect(radio(page, "laploupe", "app")).toBeFocused();
+  await radio(page, "laploupe", "app").check();
+  await expect(page.getByRole("heading", { name: "LapLoupe" })).toBeVisible();
+  await expect(pick(page, "box-platform")).toBeVisible();
+  await fillForm(page);
+  const before = await draft(page);
+  expect(before.appId).toBe("laploupe");
+  await page.waitForTimeout(20);
+  await radio(page, "second", "app").check();
+  await expect(page.getByRole("heading", { name: "Second app" })).toBeVisible();
+  const after = await draft(page);
+  expect(after.appId).toBe("second");
+  expect(after.texts).toEqual({});
+  expect(after.submissionId).not.toBe(before.submissionId);
+  expect(after.startedAt).toBeGreaterThan(before.startedAt);
+  await expect(input(page, "summary")).toHaveValue("");
+  await fillForm(page);
+  await pick(page, "review").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+});
+test("T8 キーボードだけで確認と送信（ラジオは矢印）", async ({
+  page,
+  context,
+}) => {
   await setup(context);
   await open(page);
-  await expect(pick(page, "choice-mac")).toBeFocused();
+  await expect(radio(page, "mac")).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(radio(page, "windows")).toBeChecked();
+  await expect(radio(page, "windows")).toBeFocused();
+  await page.keyboard.press("ArrowLeft");
+  await expect(radio(page, "mac")).toBeChecked();
+  await page.keyboard.press("Tab");
+  await expect(input(page, "version")).toBeFocused();
+  await page.keyboard.insertText("macOS 27.2");
+  await page.keyboard.press("Tab");
+  await page.keyboard.insertText("Example");
+  await page.keyboard.press("Tab");
+  await page.keyboard.insertText("Observed");
+  await page.keyboard.press("Tab");
+  await expect(pick(page, "review")).toBeFocused();
   await page.keyboard.press("Enter");
-  // Enter in a single-line field moves on without the button.
-  await page.keyboard.insertText("macOS");
-  await page.keyboard.press("Enter");
-  for (const value of ["Example", "Observed", "Steps"]) {
-    await page.keyboard.insertText(value);
-    await page.keyboard.press("Tab");
-    await page.keyboard.press("Enter");
-  }
-  for (let i = 0; i < 4; i++) {
-    await page.keyboard.press("Tab");
-    await page.keyboard.press("Tab");
-    await page.keyboard.press("Enter");
-  }
   await expect(pick(page, "preview-title")).toBeVisible();
   // Advance through the preview controls in document order.
   for (let i = 0; i < 40; i++) {
@@ -315,14 +1028,6 @@ test("T8 キーボードだけで確認と送信", async ({ page, context }) => 
   await page.keyboard.press("Tab");
   await page.keyboard.press("Enter");
   await expectReceipt(page);
-});
-test("T8 2つ目のアプリを選べる", async ({ page, context }) => {
-  await setup(context, false, true);
-  await open(page);
-  await page.getByRole("button", { name: "Second app" }).click();
-  await expect(page.getByRole("heading", { name: "Second app" })).toBeVisible();
-  expect((await draft(page)).answers).toEqual({});
-  await expect(pick(page, "choice-mac")).toBeVisible();
 });
 test("T9 入力前と確認時の注意帯", async ({ page, context }) => {
   await setup(context);
@@ -350,6 +1055,12 @@ test("T9 入力前と確認時の注意帯", async ({ page, context }) => {
     await expect(page.locator(".report-notice a").first()).toBeVisible();
   };
   await checkNotice();
+  // The band comes before the form's fields.
+  expect(
+    await page.evaluate(
+      `!!(document.querySelector(".report-notice").compareDocumentPosition(document.querySelector("#box-platform")) & Node.DOCUMENT_POSITION_FOLLOWING)`,
+    ),
+  ).toBe(true);
   await fill(page);
   await expect(page.locator("#preview-title")).toBeVisible();
   await checkNotice();
@@ -366,6 +1077,8 @@ test("T9 実Worker 確認画面と模擬GitHubの件名本文が完全一致", a
   const title = await pick(page, "preview-title").textContent();
   const body = await pick(page, "preview-body").textContent();
   expect(body).toContain((await draft(page)).submissionId);
+  expect(body).toContain("### 概要 / Description");
+  expect(body).not.toContain("何をしたら");
   await send(page);
   await expectReceipt(page);
   const issues = await (await request.get(api + "/__e2e/issues")).json();
@@ -405,7 +1118,9 @@ test("T9 入力したマークアップは実行されない", async ({ page, co
   await expect(pick(page, "preview-title")).toHaveText(literal);
   await expect(pick(page, "preview-body")).toHaveText(literal);
   await pick(page, "back").click();
-  await expect(page.locator(".report-answer").nth(2)).toContainText(literal);
+  await expect(input(page, "summary")).toHaveValue(literal);
+  await page.reload();
+  await expect(input(page, "summary")).toHaveValue(literal);
   await page.waitForTimeout(300);
   expect(unexpected).toEqual([]);
   expect(await page.evaluate("window.ran")).toBeUndefined();
@@ -454,15 +1169,7 @@ test("T9 previewエラー時の再試行とコピー", async ({ page, context })
     }),
   );
   await open(page);
-  await pick(page, "choice-mac").click();
-  for (const v of ["macOS", "Example", "Observed", "Steps"]) {
-    await pick(page, "answer").fill(v);
-    await pick(page, "next").click();
-  }
-  await pick(page, "skip").click();
-  await pick(page, "skip").click();
-  await pick(page, "skip").click();
-  await pick(page, "skip").click();
+  await fillAnswers(page);
   await expect(pick(page, "retry")).toBeVisible();
   await expect(pick(page, "submit")).toHaveCount(0);
   await expect(
@@ -472,26 +1179,61 @@ test("T9 previewエラー時の再試行とコピー", async ({ page, context })
   await expect
     .poll(() => page.evaluate("navigator.clipboard.readText()"))
     .toBe(
-      config.apps[0].questions
-        .map(
-          (q) =>
-            q.ja +
-            "\n" +
-            ((
-              {
-                platform: "Mac",
-                summary: "Example",
-                what: "Observed",
-                steps: "Steps",
-                os: "macOS",
-              } as Record<string, string>
-            )[q.id] ?? "（飛ばした）"),
-        )
-        .join("\n\n"),
+      listText({
+        platform: "Mac",
+        version: "macOS 27.2",
+        summary: "Example",
+        what: "Observed",
+      }),
     );
   await page.unroute(api + "/preview");
   await pick(page, "retry").click();
   await expect(pick(page, "preview-title")).toBeVisible();
+});
+test("T9 確認画面を作れないときのコピーは任意の空欄を（なし）と出す", async ({
+  page,
+  context,
+}) => {
+  await setup(context, false, [optionalApp]);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await routeApi(page, "/preview", (route) =>
+    route.fulfill({
+      status: 503,
+      json: { outcome: "unknown" },
+      headers: corsHeaders,
+    }),
+  );
+  await open(page);
+  await fillAnswers(page);
+  await expect(pick(page, "retry")).toBeVisible();
+  await pick(page, "copy").click();
+  const expected = (
+    none: string,
+    names: (q: App["questions"][number]) => string,
+  ) =>
+    optionalApp.questions
+      .map(
+        (q) =>
+          names(q) +
+          "\n" +
+          ((
+            {
+              platform: "Mac",
+              version: "macOS 27.2",
+              summary: "Example",
+              what: "Observed",
+            } as Record<string, string>
+          )[q.id] ?? none),
+      )
+      .join("\n\n");
+  await expect
+    .poll(() => page.evaluate("navigator.clipboard.readText()"))
+    .toBe(expected("（なし）", (q) => q.ja));
+  await pick(page, "en").click();
+  await pick(page, "copy").click();
+  await expect
+    .poll(() => page.evaluate("navigator.clipboard.readText()"))
+    .toBe(expected("(None)", (q) => q.en));
 });
 test("T9 preview 45秒タイムアウト", async ({ page, context }) => {
   await setup(context);
@@ -503,21 +1245,59 @@ test("T9 preview 45秒タイムアウト", async ({ page, context }) => {
     await route.abort().catch(() => {});
   });
   await open(page);
-  await pick(page, "choice-mac").click();
-  for (const v of ["macOS", "Example", "Observed", "Steps"]) {
-    await pick(page, "answer").fill(v);
-    await pick(page, "next").click();
-  }
-  await pick(page, "skip").click();
-  await pick(page, "skip").click();
-  await pick(page, "skip").click();
-  await pick(page, "skip").click();
+  await fillAnswers(page);
   await page.clock.fastForward(45001);
   await expect(pick(page, "retry")).toBeVisible();
   await expect(pick(page, "submit")).toHaveCount(0);
   await expect(
     page.getByText("届いたか確認できませんでした。", { exact: false }),
   ).toHaveCount(0);
+});
+test("T9 注意の英語", async ({ page, context }) => {
+  await setup(context);
+  await open(page);
+  await pick(page, "en").click();
+  const notice = page.locator(".report-notice");
+  await expect(notice.getByText("Before you send")).toBeVisible();
+  await expect(notice.locator("li")).toHaveCount(4);
+  for (const text of [
+    "anyone can see it (GitHub)",
+    "names, email addresses, home addresses",
+    "Your IP address is collected to prevent bots. It is not published.",
+    "Clear draft",
+  ])
+    await expect(notice.locator("li").filter({ hasText: text })).toBeVisible();
+  const more = notice.getByText("(Cloudflare)", { exact: false });
+  await expect(more).toBeHidden();
+  await notice.locator("summary").focus();
+  await page.keyboard.press("Enter");
+  await expect(more).toBeVisible();
+  await expect(notice.locator("a")).toHaveCount(2);
+  for (const item of await notice.locator("a").all())
+    await expect(item).toBeVisible();
+  await page.keyboard.press("Enter");
+  await expect(more).toBeHidden();
+});
+test("T9 previewの429は待ち時間を出す", async ({ page, context }) => {
+  await setup(context);
+  await routeApi(page, "/preview", (route) =>
+    route.fulfill({
+      status: 429,
+      json: {
+        outcome: "not_created",
+        reason: "ip_limit",
+        retryAfterSeconds: 61,
+      },
+      headers: corsHeaders,
+    }),
+  );
+  await open(page);
+  await fillAnswers(page);
+  await expect(page.getByText("あと 2 分", { exact: false })).toBeVisible();
+  await expect(page.getByText("届いたか", { exact: false })).toHaveCount(0);
+  await page.unroute(api + "/preview");
+  await pick(page, "retry").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
 });
 test("T10 成功・受付番号・リンク・下書き削除", async ({ page, context }) => {
   await setup(context);
@@ -547,7 +1327,7 @@ for (const [name, status, body, expected] of [
     "400",
     400,
     { outcome: "not_created", reason: "invalid_field", field: "summary" },
-    "入力を確認",
+    "受け付けられませんでした",
   ],
   ["403", 403, { outcome: "not_created", reason: "forbidden" }, "判定に失敗"],
   [
@@ -593,14 +1373,17 @@ for (const [name, status, body, expected] of [
       await send(page);
       await expect(page.getByText(expected, { exact: false })).toBeVisible();
       expect((await draft(page)).submissionId).toBe(before.submissionId);
-      expect((await draft(page)).answers).toEqual(before.answers);
+      expect((await draft(page)).texts).toEqual(before.texts);
       if (status !== 400) await expect(pick(page, "submit")).toBeDisabled();
       if (status !== 400 && status !== 409)
         expect(
           await page.evaluate<number>("verification.resets"),
         ).toBeGreaterThan(0);
-      if (status === 400) await pick(page, "return-preview").click();
       await page.unroute(api + "/reports");
+      if (status === 400) {
+        await pick(page, "review").click();
+        await expect(pick(page, "preview-title")).toBeVisible();
+      }
       await send(page);
       await expectReceipt(page);
     },
@@ -669,19 +1452,6 @@ test("T10 Turnstile 期限切れ・エラーで更新", async ({ page, context }
   await expect(pick(page, "submit")).toBeEnabled();
   expect(await resets()).toBe(2);
 });
-test("T8 OSのバージョンは環境のすぐあとに聞く", async ({ page, context }) => {
-  await setup(context);
-  await open(page);
-  await pick(page, "choice-mac").click();
-  await expect(page.locator("#question-label")).toHaveText(
-    "そのバージョン（例：macOS 27.2、iOS 27.1。ブラウザ版は OS とブラウザの名前も）",
-  );
-  await expect(pick(page, "skip")).toHaveCount(0);
-  await pick(page, "en").click();
-  await expect(page.locator("#question-label")).toHaveText(
-    "Its version (e.g. macOS 27.2, iOS 27.1; for web, include the OS and browser names)",
-  );
-});
 test("T10 unknown後の再読み込みでも編集不可", async ({ page, context }) => {
   await setup(context);
   await mockReport(page, 504, { outcome: "unknown" });
@@ -689,11 +1459,13 @@ test("T10 unknown後の再読み込みでも編集不可", async ({ page, contex
   await fill(page);
   await send(page);
   await expectLocked(page);
+  await expect(pick(page, "review")).toHaveCount(0);
   await page.reload();
   await expectLocked(page);
+  await expect(pick(page, "review")).toHaveCount(0);
 });
 for (const [name, status, body, expected] of [
-  ["not_created", 400, { outcome: "not_created" }, "1分"],
+  ["not_created", 403, { outcome: "not_created" }, "1分"],
   ["in_progress", 409, { outcome: "in_progress" }, "1分"],
   [
     "429 unknown",
@@ -734,9 +1506,11 @@ test("T10 未送信400の後再読み込みでも編集可", async ({ page, cont
   await open(page);
   await fill(page);
   await send(page);
-  await expect(pick(page, "answer")).toBeVisible();
+  await expect(fieldError(page, "summary")).toBeVisible();
   await page.reload();
-  await expect(pick(page, "back")).toBeVisible();
+  await expectForm(page);
+  await expect(input(page, "summary")).toHaveValue("Example");
+  expect((await draft(page)).state).toBe("unsent");
 });
 test("T10 実Worker unknown後60秒経過の照合でIssue1件", async ({
   page,
@@ -757,7 +1531,10 @@ test("T10 実Worker unknown後60秒経過の照合でIssue1件", async ({
     1,
   );
 });
-test("T10 新しい報告として送ると新ID", async ({ page, context }) => {
+test("T10 新しい報告として送ると新IDで書いた文字を引き継ぐ", async ({
+  page,
+  context,
+}) => {
   await setup(context);
   await mockReport(page, 504, { outcome: "unknown" });
   await open(page);
@@ -766,8 +1543,13 @@ test("T10 新しい報告として送ると新ID", async ({ page, context }) => 
   await send(page);
   await expectLocked(page);
   await pick(page, "new-report").click();
-  expect((await draft(page)).submissionId).not.toBe(before.submissionId);
-  expect((await draft(page)).answers).toEqual(before.answers);
+  await expectForm(page);
+  const after = await draft(page);
+  expect(after.submissionId).not.toBe(before.submissionId);
+  expect(after.texts).toEqual(before.texts);
+  expect(after.sent).toBeNull();
+  expect(after.state).toBe("unsent");
+  await expect(input(page, "summary")).toHaveValue("Example");
 });
 test("T10 実Worker 新しい報告として送ると別のIssueができる", async ({
   page,
@@ -785,7 +1567,7 @@ test("T10 実Worker 新しい報告として送ると別のIssueができる", a
   await pick(page, "new-report").click();
   const after = await draft(page);
   expect(after.submissionId).not.toBe(before.submissionId);
-  await pick(page, "return-preview").click();
+  await pick(page, "review").click();
   await expect(pick(page, "preview-body")).toContainText(after.submissionId);
   await control(request, "advance", { ms: 61000 });
   await send(page);
@@ -840,8 +1622,12 @@ test("T10 existing 内容変更", async ({ page, context }) => {
   await expectReceipt(page);
   await expect(page.getByText("前の内容で届いています。")).toBeVisible();
 });
-test("T10 30日超過で新しいID・注意表示", async ({ page, context }) => {
+test("T10 30日超過で新しいID・文字を引き継いで確認を作り直し注意を出す", async ({
+  page,
+  context,
+}) => {
   await setup(context);
+  const previews = recordPreviews(page);
   await open(page);
   await fill(page);
   const before = await draft(page);
@@ -849,14 +1635,47 @@ test("T10 30日超過で新しいID・注意表示", async ({ page, context }) =
     `const d = JSON.parse(localStorage.getItem("${storage}")); d.idAt -= 31*86400000; localStorage.setItem("${storage}",JSON.stringify(d));`,
   );
   await page.reload();
+  await expectForm(page);
+  await pick(page, "review").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
   await send(page);
   await expect(page.getByText("30日", { exact: false })).toBeVisible();
-  expect((await draft(page)).submissionId).not.toBe(before.submissionId);
+  await expect(pick(page, "preview-title")).toBeVisible();
+  const after = await draft(page);
+  expect(after.submissionId).not.toBe(before.submissionId);
+  expect(after.texts).toEqual(before.texts);
+  expect(after.startedAt).toBe(before.startedAt);
+  expect(previews.at(-1)).toEqual({
+    appId: "laploupe",
+    submissionId: after.submissionId,
+    answers: before.sent?.answers,
+  });
   await page.reload();
   await expect(page.getByText("30日", { exact: false })).toBeVisible();
+  await pick(page, "review").click();
   await send(page);
   await expectReceipt(page);
   await expect(page.getByText("30日", { exact: false })).toHaveCount(0);
+});
+test("T10 未送信の409は同じ送信IDで確認を作り直す", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  const previews = recordPreviews(page);
+  await mockReport(page, 409, {
+    outcome: "not_created",
+    reason: "preview_changed",
+  });
+  await open(page);
+  await fill(page);
+  const before = await draft(page);
+  await send(page);
+  await expect(page.getByText("確認した内容", { exact: false })).toBeVisible();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  expect(previews).toHaveLength(2);
+  expect(previews[1].submissionId).toBe(before.submissionId);
+  expect((await draft(page)).submissionId).toBe(before.submissionId);
 });
 for (const state of ["not_created", "unknown", "unknown_exhausted"]) {
   test("T10 " + state + " 本文コピー完全一致", async ({ page, context }) => {
@@ -929,7 +1748,6 @@ test("T10 apps失敗と既定Issues", async ({ page, context }) => {
     "https://github.com/oud0n/laploupe/issues",
   );
 });
-
 test("T10 Chrome再起動後も結果不明を保持", async () => {
   const dir = await mkdtemp(join(tmpdir(), "report-e2e-"));
   let browserContext: BrowserContext | undefined;
@@ -937,7 +1755,7 @@ test("T10 Chrome再起動後も結果不明を保持", async () => {
     browserContext = await chromium.launchPersistentContext(dir, {
       channel: "chrome",
       locale: "ja-JP",
-      baseURL: "http://127.0.0.1:8765",
+      baseURL: site,
     });
     await setup(browserContext);
     const first = browserContext.pages()[0];
@@ -951,7 +1769,7 @@ test("T10 Chrome再起動後も結果不明を保持", async () => {
     browserContext = await chromium.launchPersistentContext(dir, {
       channel: "chrome",
       locale: "ja-JP",
-      baseURL: "http://127.0.0.1:8765",
+      baseURL: site,
     });
     await setup(browserContext);
     const second = browserContext.pages()[0];
@@ -963,50 +1781,21 @@ test("T10 Chrome再起動後も結果不明を保持", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
-
-test("T8 任意を含む全質問に入力", async ({ page, context }) => {
-  await setup(context);
-  await open(page);
-  await pick(page, "choice-mac").click();
-  for (const value of [
-    "macOS",
-    "Summary",
-    "Observed",
-    "Steps",
-    "Expected",
-    "1.0",
-    "Mac mini",
-    "GPS",
-  ]) {
-    await pick(page, "answer").fill(value);
-    await pick(page, "next").click();
-  }
-  await expect(pick(page, "preview-title")).toBeVisible();
-  expect(Object.values((await draft(page)).answers)).toEqual([
-    "mac",
-    "macOS",
-    "Summary",
-    "Observed",
-    "Steps",
-    "Expected",
-    "1.0",
-    "Mac mini",
-    "GPS",
-  ]);
-});
 test("T8 必須空白とUnicodeコードポイント上限", async ({ page, context }) => {
   await setup(context);
   await open(page);
-  await pick(page, "choice-mac").click();
-  await pick(page, "answer").fill("  ");
-  await pick(page, "next").click();
-  await expect(pick(page, "answer-error")).not.toHaveText("");
-  await pick(page, "answer").fill("😀".repeat(81));
-  await pick(page, "next").click();
-  await expect(pick(page, "answer-error")).not.toHaveText("");
-  await pick(page, "answer").fill(" " + "😀".repeat(80) + " ");
-  await pick(page, "next").click();
-  expect((await draft(page)).answers.os).toBe("😀".repeat(80));
+  await fillForm(page, "Example", { version: "  " });
+  await pick(page, "review").click();
+  await expect(fieldError(page, "version")).toHaveText("入力してください。");
+  await input(page, "version").fill("😀".repeat(81));
+  await pick(page, "review").click();
+  await expect(input(page, "version")).toBeFocused();
+  await expect(input(page, "version")).toHaveAttribute("aria-invalid", "true");
+  await expect(pick(page, "preview-title")).toHaveCount(0);
+  await input(page, "version").fill(" " + "😀".repeat(80) + " ");
+  await pick(page, "review").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  expect((await draft(page)).sent?.answers.version).toBe("😀".repeat(80));
 });
 test("T10 Turnstileの読み込み失敗は間隔をあけて自動でやり直す", async ({
   page,
@@ -1058,78 +1847,59 @@ test("T10 429 unknownの再開案内は再読み込み後も保持", async ({
   await expect(page.getByText("午前9時", { exact: false })).toBeVisible();
   await expect(page.getByText("ごくまれに2件", { exact: false })).toBeVisible();
 });
-
-test("T9 注意の英語", async ({ page, context }) => {
-  await setup(context);
-  await open(page);
-  await pick(page, "en").click();
-  const notice = page.locator(".report-notice");
-  await expect(notice.getByText("Before you send")).toBeVisible();
-  await expect(notice.locator("li")).toHaveCount(4);
-  for (const text of [
-    "anyone can see it (GitHub)",
-    "names, email addresses, home addresses",
-    "Your IP address is collected to prevent bots. It is not published.",
-    "Clear draft",
-  ])
-    await expect(notice.locator("li").filter({ hasText: text })).toBeVisible();
-  const more = notice.getByText("(Cloudflare)", { exact: false });
-  await expect(more).toBeHidden();
-  await notice.locator("summary").focus();
-  await page.keyboard.press("Enter");
-  await expect(more).toBeVisible();
-  await expect(notice.locator("a")).toHaveCount(2);
-  for (const item of await notice.locator("a").all())
-    await expect(item).toBeVisible();
-  await page.keyboard.press("Enter");
-  await expect(more).toBeHidden();
-});
-test("T9 previewの429は待ち時間を出す", async ({ page, context }) => {
-  await setup(context);
-  await routeApi(page, "/preview", (route) =>
-    route.fulfill({
-      status: 429,
-      json: {
-        outcome: "not_created",
-        reason: "ip_limit",
-        retryAfterSeconds: 61,
-      },
-      headers: corsHeaders,
-    }),
+for (const [name, status, body] of [
+  ["409", 409, { outcome: "not_created", reason: "preview_changed" }],
+  [
+    "400（今の項目）",
+    400,
+    { outcome: "not_created", reason: "invalid_field", field: "summary" },
+  ],
+  [
+    "400（知らない項目）",
+    400,
+    { outcome: "not_created", reason: "invalid_field", field: "os" },
+  ],
+  [
+    "400（固定の名前）",
+    400,
+    { outcome: "not_created", reason: "invalid_field", field: "hash" },
+  ],
+  ["400（名前なし）", 400, { outcome: "not_created", reason: "invalid_field" }],
+] as const)
+  test(
+    "T10 結果不明の間の" +
+      name +
+      "は待っても送れないと案内する（再読み込み後も）",
+    async ({ page, context }) => {
+      await setup(context);
+      await mockReport(page, 504, { outcome: "unknown" });
+      await open(page);
+      await fill(page);
+      await send(page);
+      await expectLocked(page);
+      await page.unroute(api + "/reports");
+      await mockReport(page, status, body);
+      await send(page);
+      const check = async () => {
+        await expect(
+          page.getByText("待っても送れません", { exact: false }),
+        ).toBeVisible();
+        await expect(page.getByText("1分待って", { exact: false })).toHaveCount(
+          0,
+        );
+        await expect(pick(page, "submit")).toHaveCount(0);
+        await expect(pick(page, "new-report")).toBeVisible();
+        await expect(pick(page, "copy")).toBeVisible();
+        await expect(pick(page, "review")).toHaveCount(0);
+        await expect(page.locator(".report-field-error")).toHaveCount(0);
+        expect((await draft(page)).state).toBe("unknown");
+      };
+      await check();
+      await page.reload();
+      await check();
+    },
   );
-  await open(page);
-  await fillAnswers(page);
-  await expect(page.getByText("あと 2 分", { exact: false })).toBeVisible();
-  await expect(page.getByText("届いたか", { exact: false })).toHaveCount(0);
-  await page.unroute(api + "/preview");
-  await pick(page, "retry").click();
-  await expect(pick(page, "preview-title")).toBeVisible();
-});
-test("T8 入力途中の文字が再読み込みと言語の切り替えで残る", async ({
-  page,
-  context,
-}) => {
-  await setup(context);
-  await open(page);
-  await pick(page, "choice-mac").click();
-  const long = "x".repeat(5000);
-  await pick(page, "answer").fill(long);
-  await page.reload();
-  await expect(pick(page, "answer")).toHaveValue(long);
-  await pick(page, "answer").fill("half written");
-  await page.reload();
-  await expect(pick(page, "answer")).toHaveValue("half written");
-  await pick(page, "en").click();
-  await expect(pick(page, "answer")).toHaveValue("half written");
-  await pick(page, "next").click();
-  const saved = await page.evaluate<{
-    pending: object;
-    answers: Record<string, string>;
-  }>(`JSON.parse(localStorage.getItem("${storage}"))`);
-  expect(saved.pending).toEqual({});
-  expect(saved.answers.os).toBe("half written");
-});
-test("T8 直している途中の再読み込みでその質問に戻る", async ({
+test("T10 戻って直すはフォームへ戻りエラーを出さず最初の項目へフォーカス（確認画面）", async ({
   page,
   context,
 }) => {
@@ -1137,114 +1907,395 @@ test("T8 直している途中の再読み込みでその質問に戻る", async
   await open(page);
   await fill(page);
   await pick(page, "back").click();
-  await pick(page, "edit-what").click();
-  await pick(page, "answer").fill("rewriting");
-  await page.reload();
-  await expect(pick(page, "answer")).toHaveValue("rewriting");
-  await expect(pick(page, "return-preview")).toBeVisible();
-  expect((await draft(page)).answers.what).toBe("Observed");
-  // Leaving it unfinished must not slip past the preview.
-  await pick(page, "edit-steps").click();
-  await pick(page, "return-preview").click();
-  await expect(pick(page, "answer")).toHaveValue("rewriting");
-  await pick(page, "return-preview").click();
-  await expect(pick(page, "preview-title")).toBeVisible();
-  expect((await draft(page)).answers.what).toBe("rewriting");
+  await expectForm(page);
+  await expect(radio(page, "mac")).toBeFocused();
+  await expect(page.locator(".report-field-error")).toHaveCount(0);
+  await expect(pick(page, "copy")).toHaveCount(0);
+  await expect(input(page, "what")).toHaveValue("Observed");
 });
-test("T8 入力欄の字数を出し上限を超えると減らす字数を出す", async ({
+test("T10 戻って直すはフォームへ戻りエラーを出さず最初の項目へフォーカス（確認画面を作れない）", async ({
   page,
   context,
 }) => {
   await setup(context);
+  await routeApi(page, "/preview", (route) =>
+    route.fulfill({
+      status: 503,
+      json: { outcome: "unknown" },
+      headers: corsHeaders,
+    }),
+  );
   await open(page);
-  await pick(page, "choice-mac").click();
-  const count = pick(page, "answer-count");
-  const answer = pick(page, "answer");
-  await expect(count).toHaveText("いま 0字／80字まで");
-  await expect(answer).toHaveAttribute("aria-describedby", "answer-count");
-  expect(
-    await count.evaluate((node) =>
-      node.closest("[aria-live], [role=log], [role=alert], [role=status]"),
-    ),
-  ).toBeNull();
-  // Text the form treats as empty counts as nothing.
-  await answer.fill("\u200b".repeat(100));
-  await expect(count).toHaveText("いま 0字／80字まで");
-  // Counted like the limit: code points, without the surrounding spaces.
-  await answer.fill(" " + "😀".repeat(80) + " ");
-  await expect(count).toHaveText("いま 80字／80字まで");
-  await expect(count).not.toHaveClass(/report-error/);
-  await expect(answer).toHaveAttribute("aria-invalid", "false");
-  await answer.fill("😀".repeat(83));
-  await expect(count).toHaveText(
-    "いま 83字／80字まで。あと3字減らしてください。",
+  await radio(page, "ipad").check();
+  await fillForm(page, "Example", { platform: "ipad" });
+  await pick(page, "review").click();
+  await expect(pick(page, "retry")).toBeVisible();
+  await pick(page, "back").click();
+  await expectForm(page);
+  await expect(radio(page, "ipad")).toBeFocused();
+  await expect(page.locator(".report-field-error")).toHaveCount(0);
+  await expect(pick(page, "copy")).toHaveCount(0);
+});
+test("T10 previewの400（今の項目）はその項目に文とフォーカス・コピーは入力を並べた文", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await routeApi(page, "/preview", (route) =>
+    route.fulfill({
+      status: 400,
+      json: { outcome: "not_created", reason: "invalid_field", field: "what" },
+      headers: corsHeaders,
+    }),
   );
-  await expect(count).toHaveClass(/report-error/);
-  await expect(answer).toHaveAttribute("aria-invalid", "true");
-  await page.reload();
-  await expect(count).toHaveText(
-    "いま 83字／80字まで。あと3字減らしてください。",
+  await open(page);
+  await fillAnswers(page);
+  await expectForm(page);
+  await expect(fieldError(page, "what")).toHaveText(
+    "受け付けられませんでした。受付側が更新された可能性があります。直しても同じなら、ページを開き直してください（入力は残ります）。",
   );
+  await expect(input(page, "what")).toBeFocused();
+  await expect(input(page, "what")).toHaveAttribute("aria-invalid", "true");
+  await pick(page, "copy").click();
+  await expect
+    .poll(() => page.evaluate("navigator.clipboard.readText()"))
+    .toBe(
+      listText({
+        platform: "Mac",
+        version: "macOS 27.2",
+        summary: "Example",
+        what: "Observed",
+      }),
+    );
   await pick(page, "en").click();
-  await expect(count).toHaveText("83 / 80 characters. Remove 3 to continue.");
-  await answer.fill("macOS");
-  await expect(count).toHaveText("5 / 80 characters");
-  await expect(count).not.toHaveClass(/report-error/);
-  await expect(answer).toHaveAttribute("aria-invalid", "false");
-  await pick(page, "ja").click();
-  await pick(page, "next").click();
-  await answer.fill("Summary");
-  await pick(page, "next").click();
-  await answer.fill("x".repeat(2000));
-  await expect(count).toHaveText("いま 2,000字／2,000字まで");
-  await answer.fill("x".repeat(3234));
-  await expect(count).toHaveText(
-    "いま 3,234字／2,000字まで。あと1,234字減らしてください。",
+  await expect(fieldError(page, "what")).toHaveText(
+    "Not accepted. The service may have been updated. If it still fails after you correct it, reload this page (your input is kept).",
   );
-  await pick(page, "next").click();
-  await expect(pick(page, "answer-error")).not.toHaveText("");
-  await pick(page, "edit-summary").click();
-  await expect(count).toHaveText("いま 7字／80字まで");
-  await pick(page, "edit-platform").click();
-  await expect(count).toHaveCount(0);
+  // Rewriting the field removes the server's sentence.
+  await input(page, "what").fill("Observed again");
+  await expect(fieldError(page, "what")).toHaveCount(0);
 });
-test("T8 見えない文字だけの必須では進めない", async ({ page, context }) => {
-  await setup(context);
-  await open(page);
-  await pick(page, "choice-mac").click();
-  await pick(page, "answer").fill("\u200b\u2060");
-  await pick(page, "next").click();
-  await expect(pick(page, "answer-error")).not.toHaveText("");
-});
-test("T10 結果不明の間の409は待っても送れないと案内する", async ({
+test("T10 未送信reportsの400（今の項目）はその項目に文・コピーは確認と同じで文字を変えると入力を並べた文", async ({
   page,
   context,
 }) => {
   await setup(context);
-  await mockReport(page, 504, { outcome: "unknown" });
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await mockReport(page, 400, {
+    outcome: "not_created",
+    reason: "invalid_field",
+    field: "platform",
+  });
+  await open(page);
+  await fill(page);
+  const exact =
+    (await pick(page, "preview-title").textContent()) +
+    "\n\n" +
+    (await pick(page, "preview-body").textContent());
+  await send(page);
+  await expectForm(page);
+  await expect(fieldError(page, "platform")).toContainText(
+    "受け付けられませんでした。",
+  );
+  await expect(radio(page, "mac")).toBeFocused();
+  await pick(page, "copy").click();
+  await expect
+    .poll(() => page.evaluate("navigator.clipboard.readText()"))
+    .toBe(exact);
+  await radio(page, "windows").check();
+  await expect(fieldError(page, "platform")).toHaveCount(0);
+  await pick(page, "copy").click();
+  await expect
+    .poll(() => page.evaluate("navigator.clipboard.readText()"))
+    .toBe(
+      listText({
+        platform: "Windows",
+        version: "macOS 27.2",
+        summary: "Example",
+        what: "Observed",
+      }),
+    );
+});
+for (const path of ["/preview", "/reports"] as const)
+  test(
+    "T10 " +
+      path +
+      "の400（今の質問に無い名前）はフォームの先頭に開き直しの案内（日英）",
+    async ({ page, context }) => {
+      await setup(context);
+      await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+      await routeApi(page, path, (route) =>
+        route.fulfill({
+          status: 400,
+          json: {
+            outcome: "not_created",
+            reason: "invalid_field",
+            field: "os",
+          },
+          headers: corsHeaders,
+        }),
+      );
+      await open(page);
+      if (path === "/preview") await fillAnswers(page);
+      else {
+        await fill(page);
+        await send(page);
+      }
+      await expectForm(page);
+      const top = page.locator(".report-form > p.report-error").first();
+      await expect(top).toHaveText(
+        "受付側が更新されました。ページを開き直してください（入力は残ります）。",
+      );
+      await expect(top).toBeFocused();
+      await expect(page.locator(".report-field-error")).toHaveCount(0);
+      await expect(pick(page, "copy")).toBeVisible();
+      await pick(page, "en").click();
+      await expect(
+        page.locator(".report-form > p.report-error").first(),
+      ).toHaveText(
+        "The service was updated. Please reload this page (your input is kept).",
+      );
+      await page.reload();
+      await expect(page.locator(".report-form > p.report-error")).toHaveCount(
+        0,
+      );
+      await expect(input(page, "summary")).toHaveValue("Example");
+    },
+  );
+for (const field of [
+  "body",
+  "appId",
+  "submissionId",
+  "answers",
+  "consent",
+  "hash",
+  "honeypot",
+  "startedAt",
+  "turnstileToken",
+  undefined,
+] as const) {
+  const label = field ?? "名前なし";
+  test(
+    "T10 previewの400（固定の名前 " + label + "）は確認画面を作れない画面",
+    async ({ page, context }) => {
+      await setup(context);
+      await routeApi(page, "/preview", (route) =>
+        route.fulfill({
+          status: 400,
+          json: { outcome: "not_created", reason: "invalid_field", field },
+          headers: corsHeaders,
+        }),
+      );
+      await open(page);
+      await fillAnswers(page);
+      await expect(pick(page, "retry")).toBeVisible();
+      await expect(pick(page, "review")).toHaveCount(0);
+      await expect(pick(page, "copy")).toBeVisible();
+    },
+  );
+  test(
+    "T10 未送信reportsの400（固定の名前 " + label + "）は確認画面に残る",
+    async ({ page, context }) => {
+      await setup(context);
+      await mockReport(page, 400, {
+        outcome: "not_created",
+        reason: "invalid_field",
+        field,
+      });
+      await open(page);
+      await fill(page);
+      await send(page);
+      await expect(
+        page.getByText("入力を確認して直してください。"),
+      ).toBeVisible();
+      await expect(pick(page, "preview-title")).toBeVisible();
+      await expect(pick(page, "back")).toBeVisible();
+      await expect(pick(page, "review")).toHaveCount(0);
+      expect((await draft(page)).state).toBe("unsent");
+    },
+  );
+}
+test("T10 任意の項目を空けて結果不明→再読み込みでも結果不明のまま同じ内容で再送", async ({
+  page,
+  context,
+}) => {
+  await setup(context, false, [optionalApp]);
+  const sent: { answers: object; hash: string; submissionId: string }[] = [];
+  await routeApi(page, "/reports", async (route) => {
+    sent.push(route.request().postDataJSON() as (typeof sent)[number]);
+    await route.fulfill(
+      sent.length === 1
+        ? { status: 504, json: { outcome: "unknown" }, headers: corsFor(route) }
+        : { status: 201, json: success, headers: corsFor(route) },
+    );
+  });
   await open(page);
   await fill(page);
   await send(page);
   await expectLocked(page);
-  await page.unroute(api + "/reports");
-  await mockReport(page, 409, {
-    outcome: "not_created",
-    reason: "preview_changed",
-  });
-  await send(page);
-  const check = async () => {
-    await expect(
-      page.getByText("待っても送れません", { exact: false }),
-    ).toBeVisible();
-    await expect(page.getByText("1分待って", { exact: false })).toHaveCount(0);
-    await expect(pick(page, "submit")).toHaveCount(0);
-    await expect(pick(page, "new-report")).toBeVisible();
-    await expect(pick(page, "copy")).toBeVisible();
-    expect((await draft(page)).state).toBe("unknown");
-  };
-  await check();
   await page.reload();
-  await check();
+  await expectLocked(page);
+  expect((await draft(page)).state).toBe("unknown");
+  await send(page);
+  await expectReceipt(page);
+  expect(sent).toHaveLength(2);
+  expect(sent[1]).toMatchObject({
+    answers: sent[0].answers,
+    hash: sent[0].hash,
+    submissionId: sent[0].submissionId,
+  });
+  expect(Object.keys(sent[0].answers)).not.toContain("logger");
+});
+test("T10 質問の組が替わっても結果不明の下書きは捨てられず送った答えのまま再送", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  const sent: { answers: object; hash: string }[] = [];
+  await routeApi(page, "/reports", async (route) => {
+    sent.push(route.request().postDataJSON() as (typeof sent)[number]);
+    await route.fulfill(
+      sent.length === 1
+        ? { status: 504, json: { outcome: "unknown" }, headers: corsFor(route) }
+        : { status: 201, json: success, headers: corsFor(route) },
+    );
+  });
+  await open(page);
+  await fill(page);
+  await send(page);
+  await expectLocked(page);
+  const before = await draft(page);
+  // The service now asks the nine questions.
+  await routeEmulated(page, "/apps", oldApp);
+  await page.reload();
+  await expectLocked(page);
+  expect(await draft(page)).toEqual(before);
+  await send(page);
+  await expectReceipt(page);
+  expect(sent[1]).toMatchObject({
+    answers: sent[0].answers,
+    hash: sent[0].hash,
+  });
+});
+async function fillOld(page: Page) {
+  await radio(page, "mac").check();
+  await input(page, "os").fill("macOS 27.2");
+  await input(page, "summary").fill("Example");
+  await input(page, "what").fill("Observed");
+  await input(page, "steps").fill("Steps");
+}
+test("T10 新しい画面と古い質問（9項目）で入力・確認・送信できる", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  for (const path of ["/apps", "/preview", "/reports"])
+    await routeEmulated(page, path, oldApp);
+  await open(page);
+  for (const q of oldApp.questions)
+    await expect(pick(page, "box-" + q.id)).toBeVisible();
+  await expect(page.locator(".report-optional")).toHaveCount(4);
+  await expect(page.locator(".report-hint")).toHaveCount(0);
+  await fillOld(page);
+  await pick(page, "review").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  await expect(pick(page, "preview-body")).toContainText(
+    "### OS とそのバージョン / OS and version",
+  );
+  await send(page);
+  await expectReceipt(page);
+});
+test("T10 開いたまま9→4に替わるとpreviewと未送信reportsで開き直しの文（日英）・開き直すと入力が残り送れる", async ({
+  page,
+  context,
+  request,
+}) => {
+  await control(request, "reset");
+  await setup(context, true);
+  for (const path of ["/apps", "/preview", "/reports"])
+    await routeEmulated(page, path, oldApp);
+  await open(page);
+  await fillOld(page);
+  await pick(page, "review").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  // The worker now asks the four questions (the real one on 8787).
+  await page.unroute(api + "/reports");
+  await send(page);
+  await expectForm(page);
+  await expect(fieldError(page, "os")).toContainText(
+    "ページを開き直してください（入力は残ります）",
+  );
+  await expect(input(page, "os")).toBeFocused();
+  await page.unroute(api + "/preview");
+  await pick(page, "review").click();
+  await expect(fieldError(page, "os")).toContainText(
+    "ページを開き直してください（入力は残ります）",
+  );
+  await pick(page, "en").click();
+  await expect(fieldError(page, "os")).toContainText(
+    "reload this page (your input is kept)",
+  );
+  await page.unroute(api + "/apps");
+  await page.reload();
+  await expect(pick(page, "box-os")).toHaveCount(0);
+  await expect(radio(page, "mac")).toBeChecked();
+  await expect(input(page, "summary")).toHaveValue("Example");
+  await expect(input(page, "what")).toHaveValue("Observed");
+  // The newly required field stops the review until it is filled.
+  await pick(page, "review").click();
+  await expect(input(page, "version")).toBeFocused();
+  await input(page, "version").fill("LapLoupe 2.0, macOS 27.2");
+  await pick(page, "review").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  await send(page);
+  await expect(page.getByRole("heading", { name: /#1/ })).toBeVisible();
+  const issues = (await (await request.get(api + "/__e2e/issues")).json()) as {
+    body: string;
+  }[];
+  expect(issues[0].body).not.toContain("### OS");
+  expect(issues[0].body).not.toContain("Steps");
+});
+test("T10 開いたまま4→9に替わるとpreviewと未送信reportsで開き直しの文（日英）・開き直すと入力が残り送れる", async ({
+  page,
+  context,
+}) => {
+  await setup(context);
+  await open(page);
+  await fillForm(page);
+  await pick(page, "review").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  // The worker now asks the nine questions.
+  await routeEmulated(page, "/reports", oldApp);
+  await send(page);
+  await expectForm(page);
+  await expect(fieldError(page, "version")).toContainText(
+    "ページを開き直してください（入力は残ります）",
+  );
+  await routeEmulated(page, "/preview", oldApp);
+  await pick(page, "review").click();
+  await expect(fieldError(page, "version")).toContainText(
+    "ページを開き直してください（入力は残ります）",
+  );
+  await expect(input(page, "version")).toBeFocused();
+  await pick(page, "en").click();
+  await expect(fieldError(page, "version")).toContainText(
+    "reload this page (your input is kept)",
+  );
+  await routeEmulated(page, "/apps", oldApp);
+  await page.reload();
+  await expect(pick(page, "box-version")).toHaveCount(0);
+  await expect(radio(page, "mac")).toBeChecked();
+  await expect(input(page, "summary")).toHaveValue("Example");
+  await pick(page, "review").click();
+  await expect(input(page, "os")).toBeFocused();
+  await input(page, "os").fill("macOS 27.2");
+  await input(page, "steps").fill("Steps");
+  await pick(page, "review").click();
+  await expect(pick(page, "preview-title")).toBeVisible();
+  await send(page);
+  await expectReceipt(page);
+  expect(await page.evaluate(`localStorage.getItem("${storage}")`)).toBeNull();
 });
 test("T6 wrangler devで実際のalarmにより記録が消える", async ({ request }) => {
   const keys = async () =>
@@ -1258,10 +2309,9 @@ test("T6 wrangler devで実際のalarmにより記録が消える", async ({ req
       submissionId: id,
       answers: {
         platform: "mac",
+        version: "LapLoupe 2.0, macOS 27.2",
         summary: "Alarm",
         what: "What",
-        steps: "Steps",
-        os: "macOS",
       },
     };
     const preview = (await (
@@ -1315,12 +2365,19 @@ async function expectOtherTab(page: Page) {
   await expect(otherTab(page)).toBeVisible();
   await expect(otherTab(page)).toBeFocused();
   await expect(pick(page, "reopen")).toBeVisible();
-  for (const id of ["answer", "clear", "submit", "choice-mac", "new-report"])
+  for (const id of [
+    "field-summary",
+    "choice-platform-mac",
+    "review",
+    "clear",
+    "submit",
+    "new-report",
+  ])
     await expect(pick(page, id)).toHaveCount(0);
 }
 async function typeSummary(page: Page, text: string) {
-  await pick(page, "choice-mac").click();
-  await pick(page, "answer").fill(text);
+  await radio(page, "mac").check();
+  await input(page, "summary").fill(text);
 }
 
 test("T8 あとから開いたタブは入力できず先のタブを閉じると続けられる", async ({
@@ -1343,12 +2400,12 @@ test("T8 あとから開いたタブは入力できず先のタブを閉じる�
   await expectOtherTab(second);
   // The first tab keeps working, including after its own reload.
   await page.reload();
-  await expect(pick(page, "answer")).toHaveValue("first tab");
-  await pick(page, "answer").fill("first tab, edited");
+  await expect(input(page, "summary")).toHaveValue("first tab");
+  await input(page, "summary").fill("first tab, edited");
   await page.close();
   await second.locator("#reopen").focus();
   await second.keyboard.press("Enter");
-  await expect(pick(second, "answer")).toHaveValue("first tab, edited");
+  await expect(input(second, "summary")).toHaveValue("first tab, edited");
 });
 test("T8 画面を離れて戻るとほかのタブの下書きを上書きしない", async ({
   page,
@@ -1364,9 +2421,9 @@ test("T8 画面を離れて戻るとほかのタブの下書きを上書きし�
   await history("pagehide");
   const second = await context.newPage();
   await open(second);
-  await expect(pick(second, "answer")).toHaveValue("first tab");
-  await pick(second, "answer").fill("second tab");
-  await pick(page, "answer").fill("late write");
+  await expect(input(second, "summary")).toHaveValue("first tab");
+  await input(second, "summary").fill("second tab");
+  await input(page, "summary").fill("late write");
   await pick(page, "clear").click();
   expect(await stored(second)).toContain("second tab");
   await history("pageshow");
@@ -1430,11 +2487,12 @@ test("T10 送信中に別のタブを開いても受付番号が出て残る", a
   await expectOtherTab(page);
   expect(await stored(page)).toBe(other);
 });
-test("T10 成功のあとの新しい報告は別のタブの下書きを消さない", async ({
+test("T10 成功のあとの新しい報告は別のタブの下書きを消さずフォームで開く", async ({
   page,
   context,
 }) => {
   await setup(context);
+  const previews = recordPreviews(page);
   await open(page);
   await fill(page);
   await send(page);
@@ -1445,11 +2503,14 @@ test("T10 成功のあとの新しい報告は別のタブの下書きを消さ�
   await expectReceipt(page);
   const second = await context.newPage();
   await open(second);
-  await typeSummary(second, "second tab");
+  await fillForm(second, "second tab");
   await second.close();
   await pick(page, "new-report").click();
-  await expect(pick(page, "answer")).toHaveValue("second tab");
-  await pick(page, "answer").fill("saved again");
+  // A complete unsent draft opens the form without a review.
+  await expectForm(page);
+  await expect(input(page, "summary")).toHaveValue("second tab");
+  expect(previews).toHaveLength(1);
+  await input(page, "summary").fill("saved again");
   expect(await stored(page)).toContain("saved again");
 });
 test("T10 成功のあとに開いた別のタブの下書きへ同意を引き継がない", async ({
@@ -1491,7 +2552,7 @@ test("T10 成功のあと下書きを消せないときは空で上書きする"
   ).toHaveCount(0);
   const second = await context.newPage();
   await open(second);
-  await expect(pick(second, "choice-mac")).toBeVisible();
+  await expect(radio(second, "mac")).toBeVisible();
   expect((await draft(second)).submissionId).not.toBe(before);
 });
 test("T10 消去も上書きもできないときは開き直すと結果不明になり同じIDで送る", async ({
@@ -1532,7 +2593,7 @@ test("T8 鍵を待つ間に離れた画面は鍵を持たない", async ({ page,
   await page.close();
   const third = await context.newPage();
   await open(third);
-  await expect(pick(third, "choice-mac")).toBeVisible();
+  await expect(radio(third, "mac")).toBeVisible();
 });
 test("T8 鍵が離れたあとに渡されても持たない", async ({ page, context }) => {
   // The lock arrives late and ignores the cancellation.
@@ -1558,7 +2619,7 @@ test("T8 鍵が離れたあとに渡されても持たない", async ({ page, co
   await page.evaluate(
     `window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }))`,
   );
-  await expect(pick(page, "choice-mac")).toBeVisible();
+  await expect(radio(page, "mac")).toBeVisible();
 });
 test("T10 受付画面を使えないタブはほかのタブを止めない", async ({
   page,
@@ -1585,9 +2646,109 @@ test("T10 成功のあと下書きを消せなくても新しい報告は別の�
   await send(page);
   await expectReceipt(page);
   await pick(page, "new-report").click();
-  await expect(pick(page, "choice-mac")).toBeVisible();
+  await expect(radio(page, "mac")).toBeVisible();
   const next = await draft(page);
   expect(next.submissionId).not.toBe(before);
-  expect(next.answers).toEqual({});
+  expect(next.texts).toEqual({});
   expect(next.state).toBe("unsent");
 });
+
+// Real history navigation in Chrome with the back/forward cache, which Playwright
+// turns off by default. Each pageshow is recorded so a restore from the cache is
+// proved, not assumed; the screen itself reloads after such a restore.
+async function withBackForwardCache(
+  run: (context: BrowserContext) => Promise<void>,
+) {
+  const browser = await chromium.launch({
+    channel: "chrome",
+    ignoreDefaultArgs: ["--disable-back-forward-cache"],
+  });
+  try {
+    const context = await browser.newContext({
+      locale: "ja-JP",
+      baseURL: site,
+    });
+    await context.addInitScript(`addEventListener("pageshow", (event) => {
+      if (location.pathname !== "/report/") return;
+      const list = JSON.parse(sessionStorage.getItem("pageshows") ?? "[]");
+      list.push(event.persisted);
+      sessionStorage.setItem("pageshows", JSON.stringify(list));
+    });`);
+    await run(context);
+  } finally {
+    await browser.close();
+  }
+}
+const pageshows = (page: Page) =>
+  page.evaluate<boolean[]>(
+    `JSON.parse(sessionStorage.getItem("pageshows") ?? "[]")`,
+  );
+async function leaveAndReturn(page: Page, whileAway?: () => Promise<void>) {
+  await page.goto("/");
+  await expect(page.locator("h1")).toBeVisible();
+  await whileAway?.();
+  await page.goBack();
+  // Restored from the cache (true), then reloaded by the screen (false).
+  await expect.poll(() => pageshows(page)).toEqual([false, true, false]);
+}
+test("T8 実際の戻る（Chrome bfcache）で下書きが残り鍵を持ち直す", async () => {
+  await withBackForwardCache(async (context) => {
+    await setup(context, true);
+    const page = await context.newPage();
+    await open(page);
+    await fillForm(page, "before leaving");
+    const before = await stored(page);
+    await leaveAndReturn(page, async () => {
+      // While away the lock is free, and the draft is left alone.
+      expect(await stored(page)).toBe(before);
+    });
+    await expect(input(page, "summary")).toHaveValue("before leaving");
+    await expect(radio(page, "mac")).toBeChecked();
+    expect(await stored(page)).toBe(before);
+    const second = await context.newPage();
+    await second.goto("/report/");
+    await expectOtherTab(second);
+  });
+});
+test("T8 実際の戻る（Chrome bfcache）で離れている間に別のタブが使えば別のタブで開いています", async () => {
+  await withBackForwardCache(async (context) => {
+    await setup(context, true);
+    const page = await context.newPage();
+    await open(page);
+    await fillForm(page, "first tab");
+    const second = await context.newPage();
+    await leaveAndReturn(page, async () => {
+      await open(second);
+      await expect(input(second, "summary")).toHaveValue("first tab");
+      await input(second, "summary").fill("second tab");
+    });
+    await expectOtherTab(page);
+    expect(await stored(second)).toContain("second tab");
+  });
+});
+for (const state of ["unsent", "unknown"] as const)
+  test(
+    "T10 実際の戻る（Chrome bfcache）で" + state + "の状態が変わらない",
+    async ({ request }) => {
+      await control(request, "reset");
+      if (state === "unknown") await control(request, "fail-after-create");
+      await withBackForwardCache(async (context) => {
+        await setup(context, true);
+        const page = await context.newPage();
+        await open(page);
+        await fill(page);
+        if (state === "unknown") {
+          await send(page);
+          await expectLocked(page);
+        }
+        const before = await draft(page);
+        await leaveAndReturn(page);
+        expect(await draft(page)).toEqual(before);
+        if (state === "unknown") await expectLocked(page);
+        else await expectForm(page);
+        const second = await context.newPage();
+        await second.goto("/report/");
+        await expectOtherTab(second);
+      });
+    },
+  );

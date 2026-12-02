@@ -2,7 +2,12 @@ import { expect, test } from "vitest";
 import { apps } from "../src/apps";
 import { formatReport, marker } from "../src/format";
 import { validateReport } from "../src/validation";
-import { assertResult, makeFixture, standardAnswers } from "./fixture";
+import {
+  assertResult,
+  makeFixture,
+  optionalApp,
+  standardAnswers,
+} from "./fixture";
 
 test.each([
   "@someone",
@@ -55,29 +60,51 @@ test("T2 最大長の全項目を整形", async () => {
   const p = await f.payload({ answers });
   expect((await f.request("/preview", p)).status).toBe(200);
 });
-test("T3 日英併記・任意空欄なし・照合行", async () => {
+test("T3 日英併記・照合行・見出しは概要 / Description", async () => {
   const f = makeFixture();
   const p = await f.payload({
-    answers: { ...standardAnswers, platform: "browser", expected: "  " },
+    answers: { ...standardAnswers, platform: "browser" },
   });
   const { title, body } = formatReport(validateReport(p, apps));
   expect(title).toBe("[不具合 / Bug] Report summary");
-  expect(body).toContain("### 起きたこと / What happened");
+  expect(body).toContain("### 概要 / Description");
   expect(body).toContain("ブラウザ版 / Browser");
-  expect(body).not.toContain("Expected behavior");
   expect(body.endsWith(marker(p.submissionId))).toBe(true);
 });
-test("T3 OSのバージョンは2番目で見出しだけで意味が通る", async () => {
+test("T3 本文の見出しは4つの名前だけで案内を含まない", async () => {
   const f = makeFixture();
   const p = await f.payload();
   const { body } = formatReport(validateReport(p, apps));
   const headings = body.split("\n").filter((line) => line.startsWith("### "));
-  expect(headings.slice(0, 3)).toEqual([
-    "### どの環境で使っていますか / Which platform are you using?",
-    "### OS とそのバージョン / OS and version",
-    "### 何が起きたか、一言で / Summary",
+  expect(headings).toEqual([
+    "### プラットフォーム / Platform",
+    "### バージョン / Version",
+    "### タイトル / Title",
+    "### 概要 / Description",
   ]);
+  for (const q of apps[0].questions)
+    if (q.hint) {
+      expect(body).not.toContain(q.hint.ja);
+      expect(body).not.toContain(q.hint.en);
+    }
 });
+test.each(["", "  ", "\u200b"])(
+  "T3 試験用の任意の項目が空（%j）なら見出しごと出ない",
+  async (text) => {
+    const f = makeFixture({ apps: [optionalApp] });
+    const p = await f.payload({
+      answers: { ...standardAnswers, logger: text },
+    });
+    const { body } = formatReport(validateReport(p, [optionalApp]));
+    expect(body).not.toContain("計測器");
+    const filled = await f.payload({
+      answers: { ...standardAnswers, logger: "GPS" },
+    });
+    expect(formatReport(validateReport(filled, [optionalApp])).body).toContain(
+      "### 計測器 / Logger\n\n````text\nGPS\n````",
+    );
+  },
+);
 test("T3 previewからreportsの件名・本文が完全に一致", async () => {
   const f = makeFixture();
   const p = await f.payload();

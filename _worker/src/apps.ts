@@ -8,7 +8,10 @@ interface QuestionBase {
   ja: string;
   en: string;
   required: boolean;
-  // Issue heading when it differs from the question text.
+  // Guidance shown beside the field on the form; never part of the issue body.
+  hint?: { ja: string; en: string };
+  // Issue heading when it differs from the question name. No question sets it
+  // now; format.ts still reads it and is outside this change.
   heading?: { ja: string; en: string };
 }
 export type Question = QuestionBase &
@@ -32,8 +35,8 @@ export const apps: readonly App[] = [
     questions: [
       {
         id: "platform",
-        ja: "どの環境で使っていますか",
-        en: "Which platform are you using?",
+        ja: "プラットフォーム",
+        en: "Platform",
         required: true,
         type: "choice",
         choices: [
@@ -45,70 +48,40 @@ export const apps: readonly App[] = [
         ],
       },
       {
-        id: "os",
-        ja: "そのバージョン（例：macOS 27.2、iOS 27.1。ブラウザ版は OS とブラウザの名前も）",
-        en: "Its version (e.g. macOS 27.2, iOS 27.1; for web, include the OS and browser names)",
-        heading: { ja: "OS とそのバージョン", en: "OS and version" },
+        id: "version",
+        ja: "バージョン",
+        en: "Version",
+        hint: {
+          ja: "アプリと OS のバージョン（ブラウザ版はブラウザの名前も）。分からなければ「不明」。例：LapLoupe 2.0、macOS 27.2",
+          en: "App and OS versions (for the web version, also the browser name). If you don't know, write “unknown”. E.g. LapLoupe 2.0, macOS 27.2",
+        },
         required: true,
         type: "line",
         maxLength: 80,
       },
       {
         id: "summary",
-        ja: "何が起きたか、一言で",
-        en: "Summary",
+        ja: "タイトル",
+        en: "Title",
+        hint: {
+          ja: "何が起きたか、一言で",
+          en: "What happened, in a few words",
+        },
         required: true,
         type: "line",
         maxLength: 80,
       },
       {
         id: "what",
-        ja: "起きたことを詳しく",
-        en: "Describe what happened",
-        heading: { ja: "起きたこと", en: "What happened" },
+        ja: "概要",
+        en: "Description",
+        hint: {
+          ja: "何をしたら、どうなったか。分かれば、使った計測器やデータの種類、本来どうなってほしかったかも",
+          en: "What you did and what happened. If you can, add the logger or data type and what you expected",
+        },
         required: true,
         type: "multiline",
         maxLength: 2000,
-      },
-      {
-        id: "steps",
-        ja: "そこまでの操作の手順",
-        en: "Steps to reproduce",
-        required: true,
-        type: "multiline",
-        maxLength: 2000,
-      },
-      {
-        id: "expected",
-        ja: "本来どうなってほしかったか",
-        en: "Expected behavior",
-        required: false,
-        type: "multiline",
-        maxLength: 1000,
-      },
-      {
-        id: "appVersion",
-        ja: "アプリのバージョン（分からなければ空で可）",
-        en: "App version (if known)",
-        required: false,
-        type: "line",
-        maxLength: 40,
-      },
-      {
-        id: "device",
-        ja: "端末の機種（分かれば）",
-        en: "Device model (if known)",
-        required: false,
-        type: "line",
-        maxLength: 80,
-      },
-      {
-        id: "logger",
-        ja: "使った計測器・データの種類（分かれば）",
-        en: "Logger or data type (if known)",
-        required: false,
-        type: "line",
-        maxLength: 80,
       },
     ],
   },

@@ -51,10 +51,28 @@ export interface Payload {
 }
 export const standardAnswers = {
   platform: "mac",
+  version: "LapLoupe 2.0, macOS 27.2",
   summary: "Report summary",
   what: "Observed behavior",
-  steps: "Steps",
-  os: "macOS",
+};
+// A fictitious app with an optional question; production has none.
+export const optionalApp: App = {
+  id: "laploupe",
+  name: "LapLoupe",
+  titlePrefix: "[不具合 / Bug]",
+  labels: ["via-intake"],
+  questions: [
+    ...apps[0].questions,
+    {
+      id: "logger",
+      ja: "計測器",
+      en: "Logger",
+      hint: { ja: "分かれば", en: "If known" },
+      required: false,
+      type: "line",
+      maxLength: 80,
+    },
+  ],
 };
 export const issue = (number = 1, repo = "report-intake-test") => ({
   number,
